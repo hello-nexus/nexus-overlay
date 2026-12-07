@@ -350,15 +350,34 @@ public class PerfOverlayModelTests
     }
 
     [Fact]
+    public void Presents_outside_the_live_window_are_dropped_and_do_not_pin_later_ones()
+    {
+        var trace = new PerfFrameTrace();
+        const long now = 1_000_000_000;
+        Assert.False(trace.Add(now, 1, new[] { -3_600_000f, 20_000f, float.NaN }, new[] { 16f, 16f, 16f }));
+        Assert.Equal(0, trace.Count);
+        Assert.True(trace.Add(now, 2, new[] { 100f }, new[] { 16f }));
+        var columns = new float[4];
+        trace.Columns(now, TimeSpan.FromMilliseconds(50).Ticks, columns);
+        Assert.Equal(16f, columns[1]);
+    }
+
+    [Fact]
     public void A_full_trace_drops_the_oldest_and_clear_restarts_the_cursor()
     {
         var trace = new PerfFrameTrace();
         var n = PerfFrameTrace.Capacity + 10;
         var ago = new float[n];
         var ms = new float[n];
-        for (var i = 0; i < n; i++) { ago[i] = n - i; ms[i] = 5; }
-        trace.Add(1_000_000_000, 3, ago, ms);
+        // The ten oldest are the only long frames; a full ring must drop exactly those.
+        for (var i = 0; i < n; i++) { ago[i] = (n - i) * 0.5f; ms[i] = i < 10 ? 99 : 5; }
+        const long now = 1_000_000_000;
+        trace.Add(now, 3, ago, ms);
         Assert.Equal(PerfFrameTrace.Capacity, trace.Count);
+        var columns = new float[(int)(TimeSpan.FromSeconds(10).Ticks / 10_000)];
+        trace.Columns(now, 10_000, columns);
+        Assert.DoesNotContain(99f, columns);
+        Assert.Contains(5f, columns);
         trace.Clear();
         Assert.Equal(0, trace.Count);
         Assert.Equal(0, trace.Cursor);

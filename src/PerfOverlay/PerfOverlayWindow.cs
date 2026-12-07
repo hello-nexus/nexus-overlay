@@ -284,7 +284,12 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
             Hide();
             return;
         }
-        if (feed is null) return;
+        if (feed is null)
+        {
+            _livePresenting = false;
+            UpdateFrameTimer();
+            return;
+        }
         _livePresenting = feed.Presenting;
         var foreground = Native.GetForegroundWindow();
         var fullscreen = IsFullscreen(foreground, out var foregroundMonitor);
@@ -367,6 +372,10 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         Native.KillTimer(_hwnd, FrameTimer);
         _frames.Clear();
         _lastFrameColumn = long.MinValue;
+        // The next tick repaints the emptied graph instead of leaving the last trace up.
+        if (_layout is { } shown)
+            foreach (var slot in shown.Slots)
+                if (slot.Shape == PerfShape.FrameGraph) _items[slot.ItemIndex].ForceRedraw();
     }
 
     private bool HasLiveGraph(PerfCompiledLayout layout)
@@ -383,8 +392,15 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         var added = false;
         if (now - _lastFramePoll >= FramePollTicks)
         {
-            _lastFramePoll = now;
-            if (_fetchFrames(_frames.Cursor) is { } f) added = _frames.Add(PerfFrameTrace.Now(), f.Cursor, f.Ago, f.Ms);
+            // A failed poll stops the timer until the 1 Hz tick sees the service again, so a hung service is not polled every frame.
+            if (_fetchFrames(_frames.Cursor) is not { } f)
+            {
+                _livePresenting = false;
+                UpdateFrameTimer();
+                return;
+            }
+            _lastFramePoll = PerfFrameTrace.Now();
+            added = _frames.Add(_lastFramePoll, f.Cursor, f.Ago, f.Ms);
         }
         var right = now - PerfFrameTrace.DisplayDelayTicks;
         var column = right / PerfFrameTrace.TicksPerColumn(_atlas?.Scale ?? 1);

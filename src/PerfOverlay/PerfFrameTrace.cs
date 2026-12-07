@@ -9,11 +9,15 @@ namespace Nexus.Overlay.PerfOverlay;
 /// </summary>
 internal sealed class PerfFrameTrace
 {
-    public const int Capacity = 4096;
+    /// <summary>Holds the widest graph's span at well over 1000 fps.</summary>
+    public const int Capacity = 16384;
     /// <summary>Scroll speed at 100% scale.</summary>
     public const double PixelsPerSecond = 40;
     /// <summary>Presents this recent are not drawn yet: above the measured ETW delivery delay plus one poll, so frames never pop in behind the right edge.</summary>
     public static readonly long DisplayDelayTicks = TimeSpan.FromMilliseconds(150).Ticks;
+    /// <summary>The service's live window, in ms.</summary>
+    public const float MaxAgoMs = 10_000;
+    private const float MaxAgoSlackMs = 50;
 
     private readonly long[] _at = new long[Capacity];
     private readonly float[] _ms = new float[Capacity];
@@ -36,14 +40,18 @@ internal sealed class PerfFrameTrace
         Cursor = 0;
     }
 
-    /// <summary>Adds one poll's presents, oldest first, each <paramref name="agoMs"/> before <paramref name="now"/>; returns whether any was added.</summary>
+    /// <summary>Adds one poll's presents, oldest first, each <paramref name="agoMs"/> before <paramref name="now"/>; returns whether any was kept.</summary>
     public bool Add(long now, long cursor, ReadOnlySpan<float> agoMs, ReadOnlySpan<float> frameMs)
     {
         if (cursor > 0) Cursor = cursor;
         var n = Math.Min(agoMs.Length, frameMs.Length);
+        var kept = false;
         for (var i = 0; i < n; i++)
         {
             if (!float.IsFinite(agoMs[i]) || !float.IsFinite(frameMs[i]) || frameMs[i] <= 0) continue;
+            // An "ago" outside the service's live window is a clock jump; placing it would pin every later present to it.
+            if (agoMs[i] < -MaxAgoSlackMs || agoMs[i] > MaxAgoMs) continue;
+            kept = true;
             var at = now - (long)(agoMs[i] * TimeSpan.TicksPerMillisecond);
             // Two polls measure "ago" against slightly different clocks; order stays monotonic.
             if (_count > 0 && at < At(_count - 1)) at = At(_count - 1);
@@ -52,7 +60,7 @@ internal sealed class PerfFrameTrace
             _next = (_next + 1) % Capacity;
             if (_count < Capacity) _count++;
         }
-        return n > 0;
+        return kept;
     }
 
     /// <summary>
