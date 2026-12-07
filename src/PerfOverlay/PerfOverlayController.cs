@@ -24,7 +24,7 @@ internal sealed class PerfOverlayController
         get { lock (_gate) return _thread is not null; }
     }
 
-    public void Apply(Func<PerfFeed?> fetch, PerfOverlayState? state)
+    public void Apply(Func<PerfFeed?> fetch, Func<long, PerfFrames?> fetchFrames, PerfOverlayState? state)
     {
         var config = PerfOverlayConfig.From(state);
         if (!config.Enabled)
@@ -46,7 +46,7 @@ internal sealed class PerfOverlayController
                 {
                     // A stopped thread may still be inside a feed request; its window goes before this one exists.
                     if (previous is not null && !previous.Join(StopJoinMs)) Log.Warn("perf-overlay: previous thread did not stop in time");
-                    PerfOverlayWindow.Run(this, fetch);
+                    PerfOverlayWindow.Run(this, fetch, fetchFrames);
                 })
                 {
                     IsBackground = true,

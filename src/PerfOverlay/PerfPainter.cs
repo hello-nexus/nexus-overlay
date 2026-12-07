@@ -11,12 +11,16 @@ internal sealed unsafe class PerfPainter
     private bool[] _changed = Array.Empty<bool>();
     private bool[] _dirty = Array.Empty<bool>();
     private uint[] _base = Array.Empty<uint>();
-    private readonly float[] _scratch = new float[PerfItemRuntime.HistorySize];
-    private readonly float[] _series = new float[PerfItemRuntime.HistorySize];
+    private float[] _columns = Array.Empty<float>();
+    private float[] _scratch = Array.Empty<float>();
 
     public PerfOverlayConfig Config { get; set; } = new();
     public PerfGlyphAtlas Atlas { get; set; } = null!;
     public PerfItemRuntime[] Items { get; set; } = Array.Empty<PerfItemRuntime>();
+    /// <summary>The frame-time graph's presents; none draws an empty graph.</summary>
+    public PerfFrameTrace? Frames { get; set; }
+    /// <summary>The trace time at the frame-time graph's right edge.</summary>
+    public long FrameRight { get; set; }
 
     /// <summary>Repaints the items whose content changed (all of them after a compile); returns the union of what was touched, empty when nothing was.</summary>
     public PerfRect Render(PerfCompiledLayout layout, uint* surface, bool full)
@@ -132,12 +136,16 @@ internal sealed unsafe class PerfPainter
                 DrawCores(px, w, clip, slot, rt, baseColor);
                 break;
             case PerfShape.FrameGraph:
-                // One point per tick (the worst frame of that second), drawn like any history graph but scaled and marked by the stutter rule.
-                for (var i = 0; i < rt.HistoryCount; i++) _series[i] = rt.History(i);
-                var series = new ReadOnlySpan<float>(_series, 0, rt.HistoryCount);
-                var median = rt.FrameMedian > 0 ? rt.FrameMedian : PerfGraph.Median(series, _scratch);
-                DrawLineGraph(px, w, clip, slot.ShapeRect, layout, series, PerfGraph.TopMs(median),
-                    PerfItemRuntime.HistorySize, median, baseColor, outline);
+                var graph = slot.ShapeRect;
+                if (_columns.Length != graph.Width)
+                {
+                    _columns = new float[graph.Width];
+                    _scratch = new float[graph.Width];
+                }
+                if (Frames is { } frames && !rt.IsPlaceholder) frames.Columns(FrameRight, PerfFrameTrace.TicksPerColumn(Atlas.Scale), _columns);
+                else _columns.AsSpan().Fill(float.NaN);
+                var median = rt.FrameMedian > 0 ? rt.FrameMedian : ColumnMedian();
+                DrawFrameColumns(px, w, clip, graph, layout, _columns, median, Config.ThresholdColors, baseColor, outline);
                 break;
             case PerfShape.Sparkline:
                 DrawHistory(px, w, clip, slot, rt, layout, baseColor, outline);
@@ -202,33 +210,46 @@ internal sealed unsafe class PerfPainter
         }
     }
 
-    private void DrawLineGraph(Span<uint> px, int stride, PerfRect clip, PerfRect graph, PerfCompiledLayout layout, ReadOnlySpan<float> times,
-        float top, int capacity, double median, uint color, bool outline)
+    private double ColumnMedian()
+    {
+        var n = 0;
+        foreach (var v in _columns)
+            if (!float.IsNaN(v)) _scratch[n++] = v;
+        return PerfGraph.Median(_scratch.AsSpan(0, n), _scratch);
+    }
+
+    // One point per pixel column; a column with no present is bridged by the line between its neighbors.
+    private static void DrawFrameColumns(Span<uint> px, int stride, PerfRect clip, PerfRect graph, PerfCompiledLayout layout,
+        ReadOnlySpan<float> columns, double median, bool spikes, uint color, bool outline)
     {
         var r = layout.OutlineRadius;
         var t = layout.LineThickness;
         var baseY = graph.Bottom - 1;
-        var start = Math.Max(0, times.Length - capacity);
-        var count = times.Length - start;
-        if (outline)
+        var top = PerfGraph.TopMs(median);
+        if (outline) PerfRaster.FillRect(px, stride, clip, new PerfRect(graph.Left - r, baseY - r, graph.Right + r, baseY + 1 + r), PerfRaster.Outline);
+        else PerfRaster.FillRect(px, stride, clip, new PerfRect(graph.Left, baseY, graph.Right, baseY + 1), PerfRaster.Baseline);
+        // Spikes draw last so a steady segment never covers one.
+        for (var pass = 0; pass < (outline ? 1 : 2); pass++)
         {
-            PerfRaster.FillRect(px, stride, clip, new PerfRect(graph.Left - r, baseY - r, graph.Right + r, baseY + 1 + r), PerfRaster.Outline);
-            for (var i = 1; i < count; i++) FrameSegment(px, stride, clip, graph, times, start, i, count, capacity, top, t + 2 * r, PerfRaster.Outline);
-            return;
+            var prev = -1;
+            for (var i = 0; i < columns.Length; i++)
+            {
+                var v = columns[i];
+                if (float.IsNaN(v)) continue;
+                var from = prev < 0 ? i : prev;
+                prev = i;
+                if (outline)
+                {
+                    Segment(px, stride, clip, graph, columns, from, i, top, t + 2 * r, PerfRaster.Outline);
+                    continue;
+                }
+                var spike = spikes && PerfGraph.IsSpike(v, median);
+                if (spike == (pass == 1)) Segment(px, stride, clip, graph, columns, from, i, top, t, spike ? PerfRaster.Spike : color);
+            }
         }
-        PerfRaster.FillRect(px, stride, clip, new PerfRect(graph.Left, baseY, graph.Right, baseY + 1), PerfRaster.Baseline);
-        var spikes = Config.ThresholdColors;
-        for (var i = 1; i < count; i++)
-            if (!spikes || !PerfGraph.IsSpike(times[start + i], median)) FrameSegment(px, stride, clip, graph, times, start, i, count, capacity, top, t, color);
-        if (!spikes) return;
-        for (var i = 1; i < count; i++)
-            if (PerfGraph.IsSpike(times[start + i], median)) FrameSegment(px, stride, clip, graph, times, start, i, count, capacity, top, t, PerfRaster.Spike);
     }
 
-    private static void FrameSegment(Span<uint> px, int stride, PerfRect clip, PerfRect graph, ReadOnlySpan<float> times, int start, int i,
-        int count, int capacity, float top, int thickness, uint color)
-    {
-        PerfRaster.Line(px, stride, clip, PerfGraph.X(i - 1, count, capacity, graph), PerfGraph.Y(times[start + i - 1], top, graph),
-            PerfGraph.X(i, count, capacity, graph), PerfGraph.Y(times[start + i], top, graph), thickness, color);
-    }
+    private static void Segment(Span<uint> px, int stride, PerfRect clip, PerfRect graph, ReadOnlySpan<float> columns, int from, int to,
+        float top, int thickness, uint color) =>
+        PerfRaster.Line(px, stride, clip, graph.Left + from, PerfGraph.Y(columns[from], top, graph), graph.Left + to, PerfGraph.Y(columns[to], top, graph), thickness, color);
 }

@@ -583,7 +583,7 @@ public class PerfGraphTests
     [Fact]
     public void Median_of_even_and_odd_runs()
     {
-        var scratch = new float[PerfItemRuntime.HistorySize];
+        var scratch = new float[8];
         Assert.Equal(2, PerfGraph.Median(new[] { 3f, 1f, 2f }, scratch));
         Assert.Equal(2.5, PerfGraph.Median(new[] { 4f, 1f, 2f, 3f }, scratch));
         Assert.Equal(0, PerfGraph.Median(Array.Empty<float>(), scratch));

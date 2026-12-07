@@ -287,48 +287,81 @@ public class PerfOverlayModelTests
     }
 
     [Fact]
-    public void The_frame_time_graph_takes_one_point_per_tick_the_worst_frame_of_the_second_while_the_readout_stays_the_average()
+    public void The_frame_time_graph_keeps_no_per_second_history_and_repaints_when_the_median_moves()
     {
         var rt = new PerfItemRuntime();
         var item = Item("frametime", PerfShow.Graph);
-        var feed = new PerfFeed { MedianMs = 5.5, Items = { new PerfReading { Id = "frametime", V = 6.9, Peak = 7.4 } } };
+        var feed = new PerfFeed { MedianMs = 5.5, Items = { new PerfReading { Id = "frametime", V = 6.9 } } };
         rt.Apply(item, feed.Find("frametime"), feed, Now);
-        Assert.Equal(1, rt.HistoryCount);
-        Assert.Equal(7.4f, rt.History(0));
+        Assert.Equal(0, rt.HistoryCount);
         Assert.Equal("6.9", rt.Text.ToString());
         Assert.Equal(5.5f, rt.FrameMedian);
         rt.MarkDrawn();
-        feed.Items[0].Peak = 31;
+        Assert.False(rt.Apply(item, feed.Find("frametime"), feed, Now));
+        feed.MedianMs = 7;
         Assert.True(rt.Apply(item, feed.Find("frametime"), feed, Now));
-        Assert.Equal(2, rt.HistoryCount);
-        Assert.Equal(31f, rt.History(1));
+        Assert.Equal(7f, rt.FrameMedian);
     }
 
-    [Theory]
-    [InlineData(60)]
-    [InlineData(240)]
-    public void The_graph_advances_one_point_per_tick_at_any_frame_rate_and_keeps_sixty_seconds(int fps)
+    private static readonly long Tpc = TimeSpan.FromMilliseconds(25).Ticks;
+
+    [Fact]
+    public void Each_column_holds_the_longest_frame_presented_in_its_slice()
     {
-        var rt = new PerfItemRuntime();
-        var item = Item("frametime", PerfShow.Graph);
-        for (var tick = 0; tick < 75; tick++)
-        {
-            var feed = new PerfFeed { Items = { new PerfReading { Id = "frametime", V = 1000.0 / fps, Peak = tick == 70 ? 150 : 1000.0 / fps * 1.1 } } };
-            rt.Apply(item, feed.Find("frametime"), feed, Now);
-        }
-        Assert.Equal(PerfItemRuntime.HistorySize, rt.HistoryCount);
-        // The stutter sat at tick 70, so it is the 5th newest of 75, whatever the frame rate.
-        Assert.Equal(150f, rt.History(PerfItemRuntime.HistorySize - 1 - 4));
+        var trace = new PerfFrameTrace();
+        var now = 1000 * Tpc;
+        // 60 ms ago lands three columns back; 20 and 10 ms ago share the column before the newest.
+        trace.Add(now, 7, new[] { 60f, 20f, 10f }, new[] { 16f, 9f, 31f });
+        var columns = new float[4];
+        trace.Columns(now, Tpc, columns);
+        Assert.Equal(16f, columns[0]);
+        Assert.True(float.IsNaN(columns[1]));
+        Assert.Equal(31f, columns[2]);
+        Assert.True(float.IsNaN(columns[3]));
+        Assert.Equal(7, trace.Cursor);
     }
 
     [Fact]
-    public void A_frame_time_graph_without_a_peak_falls_back_to_the_current_value()
+    public void Columns_move_in_whole_pixels_with_absolute_time()
     {
-        var rt = new PerfItemRuntime();
-        var item = Item("frametime", PerfShow.Graph);
-        var feed = new PerfFeed { Items = { new PerfReading { Id = "frametime", V = 8 } } };
-        rt.Apply(item, feed.Find("frametime"), feed, Now);
-        Assert.Equal(8f, rt.History(0));
+        var trace = new PerfFrameTrace();
+        var start = 1000 * Tpc;
+        trace.Add(start, 1, new[] { 0f }, new[] { 12f });
+        var columns = new float[3];
+        trace.Columns(start + Tpc / 2, Tpc, columns);
+        Assert.Equal(12f, columns[2]);
+        trace.Columns(start + Tpc, Tpc, columns);
+        Assert.Equal(12f, columns[1]);
+        Assert.True(float.IsNaN(columns[2]));
+    }
+
+    [Fact]
+    public void Presents_newer_than_the_right_edge_wait_and_a_later_poll_never_goes_back_in_time()
+    {
+        var trace = new PerfFrameTrace();
+        var now = 1000 * Tpc;
+        trace.Add(now, 1, new[] { 0f }, new[] { 10f });
+        trace.Add(now - Tpc * 5, 2, new[] { 0f }, new[] { 20f });
+        var columns = new float[2];
+        trace.Columns(now - Tpc, Tpc, columns);
+        Assert.All(columns, c => Assert.True(float.IsNaN(c)));
+        trace.Columns(now, Tpc, columns);
+        Assert.Equal(20f, columns[1]);
+    }
+
+    [Fact]
+    public void A_full_trace_drops_the_oldest_and_clear_restarts_the_cursor()
+    {
+        var trace = new PerfFrameTrace();
+        var n = PerfFrameTrace.Capacity + 10;
+        var ago = new float[n];
+        var ms = new float[n];
+        for (var i = 0; i < n; i++) { ago[i] = n - i; ms[i] = 5; }
+        trace.Add(1_000_000_000, 3, ago, ms);
+        Assert.Equal(PerfFrameTrace.Capacity, trace.Count);
+        trace.Clear();
+        Assert.Equal(0, trace.Count);
+        Assert.Equal(0, trace.Cursor);
     }
 
     [Fact]
@@ -366,12 +399,11 @@ public class PerfOverlayModelTests
 
         var frames = new PerfItemRuntime();
         var frameItem = Item("frametime", PerfShow.Graph);
-        var feed = new PerfFeed { Items = { new PerfReading { Id = "frametime", V = 6, Peak = 9 } } };
+        var feed = new PerfFeed { Items = { new PerfReading { Id = "frametime", V = 6 } } };
         frames.Apply(frameItem, feed.Find("frametime"), feed, Now, editing: true);
-        Assert.Equal(1, frames.HistoryCount);
-        var idle = new PerfFeed();
-        frames.Apply(frameItem, null, idle, Now, editing: true);
-        Assert.Equal(0, frames.HistoryCount);
+        Assert.False(frames.IsPlaceholder);
+        frames.Apply(frameItem, null, new PerfFeed(), Now, editing: true);
+        Assert.True(frames.IsPlaceholder);
     }
 
     [Fact]

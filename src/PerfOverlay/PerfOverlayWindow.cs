@@ -8,10 +8,12 @@ namespace Nexus.Overlay.PerfOverlay;
 
 /// <summary>
 /// The performance overlay: a layered, click-through, non-activating topmost
-/// window owned by its own below-normal, EcoQoS thread. It wakes only on its
+/// window owned by its own below-normal, EcoQoS thread. It wakes on its
 /// once-a-second timer, a foreground change or a config message; each wake
 /// is one small feed request and, only when pixels
 /// changed, a CPU redraw of the changed rows and one UpdateLayeredWindow.
+/// While a frame-time graph is on screen and a game presents, a faster frame
+/// timer polls the live presents and redraws only that graph.
 /// Nothing is injected into or hooked inside any other process.
 /// </summary>
 internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
@@ -30,11 +32,21 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
     private const uint CadenceMs = 1000;
     private const int ScreenMarginPx = 10;
     private static readonly UIntPtr TickTimer = new(1);
+    private static readonly UIntPtr FrameTimer = new(2);
+    // One system timer tick; the graph moves when its column clock crosses a pixel.
+    private const uint FrameTimerMs = 15;
+    private static readonly long FramePollTicks = TimeSpan.FromMilliseconds(30).Ticks;
 
     [ThreadStatic] private static PerfOverlayWindow? _current;
 
     private readonly PerfOverlayController _controller;
     private readonly Func<PerfFeed?> _fetch;
+    private readonly Func<long, PerfFrames?> _fetchFrames;
+    private readonly PerfFrameTrace _frames = new();
+    private readonly Action _frameTickAction;
+    private bool _frameTimerArmed;
+    private long _lastFramePoll;
+    private long _lastFrameColumn = long.MinValue;
     private IntPtr _hwnd;
     private IntPtr _hook;
     private PerfOverlayConfig _config = new();
@@ -60,17 +72,20 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
     private int _y = int.MinValue;
     private List<(string Id, Native.RECT Bounds)>? _displays;
 
-    private PerfOverlayWindow(PerfOverlayController controller, Func<PerfFeed?> fetch)
+    private PerfOverlayWindow(PerfOverlayController controller, Func<PerfFeed?> fetch, Func<long, PerfFrames?> fetchFrames)
     {
         _controller = controller;
         _fetch = fetch;
+        _fetchFrames = fetchFrames;
         _tickAction = Tick;
+        _frameTickAction = FrameTick;
+        _painter.Frames = _frames;
     }
 
     /// <summary>Thread body: create the window, pump its messages until WM_QUIT, tear down.</summary>
-    public static void Run(PerfOverlayController controller, Func<PerfFeed?> fetch)
+    public static void Run(PerfOverlayController controller, Func<PerfFeed?> fetch, Func<long, PerfFrames?> fetchFrames)
     {
-        var window = new PerfOverlayWindow(controller, fetch);
+        var window = new PerfOverlayWindow(controller, fetch, fetchFrames);
         try
         {
             PerfThreadQos.Apply();
@@ -154,6 +169,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         if (_hwnd != IntPtr.Zero)
         {
             Native.KillTimer(_hwnd, TickTimer);
+            Native.KillTimer(_hwnd, FrameTimer);
             if (Native.IsWindow(_hwnd)) Native.DestroyWindow(_hwnd);
             Win32Window.Unregister(_hwnd);
             _hwnd = IntPtr.Zero;
@@ -169,6 +185,9 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         {
             case Native.WM_TIMER when wParam == (IntPtr)(long)TickTimer.ToUInt64():
                 Guard(_tickAction);
+                return IntPtr.Zero;
+            case Native.WM_TIMER when wParam == (IntPtr)(long)FrameTimer.ToUInt64():
+                Guard(_frameTickAction);
                 return IntPtr.Zero;
             case WmApplyConfig:
                 if (_controller.Current() is { } config) Guard(() => ApplyConfig(config));
@@ -266,6 +285,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
             return;
         }
         if (feed is null) return;
+        _livePresenting = feed.Presenting;
         var foreground = Native.GetForegroundWindow();
         var fullscreen = IsFullscreen(foreground, out var foregroundMonitor);
 
@@ -302,6 +322,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         _painter.Config = _config;
         _painter.Atlas = _atlas;
         _painter.Items = _items;
+        _painter.FrameRight = PerfFrameTrace.Now() - PerfFrameTrace.DisplayDelayTicks;
         if (_pixels == null) throw new InvalidOperationException("no surface");
         var dirty = _painter.Render(layout, _pixels, full);
 
@@ -327,6 +348,53 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         {
             Raise();
         }
+        UpdateFrameTimer();
+    }
+
+    private bool _livePresenting;
+
+    // Runs only while a frame-time graph is on screen and the focused app presents.
+    private void UpdateFrameTimer()
+    {
+        var want = _shown && _livePresenting && _layout is { } layout && HasLiveGraph(layout);
+        if (want == _frameTimerArmed) return;
+        _frameTimerArmed = want;
+        if (want)
+        {
+            Native.SetTimer(_hwnd, FrameTimer, FrameTimerMs, IntPtr.Zero);
+            return;
+        }
+        Native.KillTimer(_hwnd, FrameTimer);
+        _frames.Clear();
+        _lastFrameColumn = long.MinValue;
+    }
+
+    private bool HasLiveGraph(PerfCompiledLayout layout)
+    {
+        foreach (var slot in layout.Slots)
+            if (slot.Shape == PerfShape.FrameGraph && !_items[slot.ItemIndex].IsPlaceholder) return true;
+        return false;
+    }
+
+    private void FrameTick()
+    {
+        if (!_frameTimerArmed || _layout is not { } layout || _pixels == null || _x == int.MinValue) return;
+        var now = PerfFrameTrace.Now();
+        var added = false;
+        if (now - _lastFramePoll >= FramePollTicks)
+        {
+            _lastFramePoll = now;
+            if (_fetchFrames(_frames.Cursor) is { } f) added = _frames.Add(PerfFrameTrace.Now(), f.Cursor, f.Ago, f.Ms);
+        }
+        var right = now - PerfFrameTrace.DisplayDelayTicks;
+        var column = right / PerfFrameTrace.TicksPerColumn(_atlas?.Scale ?? 1);
+        if (!added && column == _lastFrameColumn) return;
+        _lastFrameColumn = column;
+        foreach (var slot in layout.Slots)
+            if (slot.Shape == PerfShape.FrameGraph) _items[slot.ItemIndex].ForceRedraw();
+        _painter.FrameRight = right;
+        var dirty = _painter.Render(layout, _pixels, false);
+        if (dirty.Height > 0) Present(_x, _y, layout.Width, layout.Height, dirty);
     }
 
     // The edge margin plus the percent offsets in pixels; recomputed only when the area, DPI or an offset changes, not every tick.
@@ -390,6 +458,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         if (!_shown) return;
         Native.ShowWindow(_hwnd, Native.SW_HIDE);
         _shown = false;
+        UpdateFrameTimer();
     }
 
     private static bool IsFullscreen(IntPtr window, out IntPtr monitor)

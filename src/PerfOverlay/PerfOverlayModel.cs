@@ -262,7 +262,7 @@ internal static class PerfFormat
 /// </summary>
 internal sealed class PerfItemRuntime
 {
-    /// <summary>One-second samples kept for a non-frame-time graph.</summary>
+    /// <summary>One-second samples kept for a sensor graph.</summary>
     public const int HistorySize = 60;
     public const int MaxCores = 64;
     /// <summary>Tracks a placeholder cores item draws before any reading says how many there are.</summary>
@@ -360,14 +360,16 @@ internal sealed class PerfItemRuntime
             _coreCount = count;
         }
 
-        if (metric.IsFrametime && item.Show == PerfShow.Graph)
+        var frameGraph = metric.IsFrametime && item.Show == PerfShow.Graph;
+        if (frameGraph)
         {
-            _frameMedian = feed?.MedianMs is { } m && double.IsFinite(m) ? (float)m : 0;
-            // The frame-time graph plots the worst frame of each second, one point per tick like every other graph.
-            if (reading?.Peak is { } peak && double.IsFinite(peak)) value = (float)peak;
+            // The graph itself draws the live trace, repainted by the overlay's frame timer.
+            var median = feed?.MedianMs is { } m && double.IsFinite(m) ? (float)m : 0;
+            if (median != _frameMedian) changed = true;
+            _frameMedian = median;
         }
 
-        if (present && item.Show == PerfShow.Graph)
+        if (present && item.Show == PerfShow.Graph && !frameGraph)
         {
             // A graph moves every tick: one more sample, so it always repaints.
             if (_historyCount < HistorySize)

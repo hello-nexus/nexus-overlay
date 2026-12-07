@@ -89,6 +89,26 @@ internal sealed class NexusApi
         }
     }
 
+    /// <summary>The presents since <paramref name="after"/> for the frame-time graph, from the overlay's own thread like the feed. Null = failed.</summary>
+    public PerfFrames? GetPerfFrames(long after)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "/overlay/perf/frames?after=" + after.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (!string.IsNullOrEmpty(Token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", Token);
+            using var cts = new System.Threading.CancellationTokenSource(PerfFeedTimeout);
+            using var resp = _http.Send(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var stream = resp.Content.ReadAsStream(cts.Token);
+            return JsonSerializer.Deserialize(stream, ApiJson.Default.PerfFrames);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     // Bounds how long a stopped overlay thread lingers; stays under PerfOverlayController.StopJoinMs.
     private static readonly TimeSpan PerfFeedTimeout = TimeSpan.FromMilliseconds(700);
 
@@ -234,6 +254,17 @@ internal sealed class PerfFeed
     }
 }
 
+/// <summary>GET /overlay/perf/frames: presents newer than the cursor, oldest first.</summary>
+internal sealed class PerfFrames
+{
+    /// <summary>The newest present; the next poll sends it back. 0 when nothing is presenting.</summary>
+    public long Cursor { get; set; }
+    /// <summary>Per present: ms before the response.</summary>
+    public float[] Ago { get; set; } = Array.Empty<float>();
+    /// <summary>Per present: its frame time in ms.</summary>
+    public float[] Ms { get; set; } = Array.Empty<float>();
+}
+
 internal sealed class PerfReading
 {
     public string Id { get; set; } = "";
@@ -242,8 +273,6 @@ internal sealed class PerfReading
     public double? Total { get; set; }
     /// <summary>"ok" | "warn" | "critical".</summary>
     public string? Level { get; set; }
-    /// <summary>The worst frame time of the last second (frametime): the graph's one point per tick.</summary>
-    public double? Peak { get; set; }
     /// <summary>Per-core load in percent (cpu.cores).</summary>
     public double[]? Cores { get; set; }
 }
@@ -365,6 +394,7 @@ internal sealed class ClientMemSample
 [JsonSerializable(typeof(PerfOverlayState))]
 [JsonSerializable(typeof(PerfItemState))]
 [JsonSerializable(typeof(PerfFeed))]
+[JsonSerializable(typeof(PerfFrames))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 internal partial class ApiJson : JsonSerializerContext
 {

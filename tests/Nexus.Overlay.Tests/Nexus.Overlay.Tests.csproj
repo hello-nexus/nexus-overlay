@@ -62,6 +62,7 @@
     <Compile Include="..\..\src\PerfOverlay\PerfOverlayModel.cs" Link="src\PerfOverlay\PerfOverlayModel.cs" />
     <Compile Include="..\..\src\PerfOverlay\PerfOverlayLayout.cs" Link="src\PerfOverlay\PerfOverlayLayout.cs" />
     <Compile Include="..\..\src\PerfOverlay\PerfRaster.cs" Link="src\PerfOverlay\PerfRaster.cs" />
+    <Compile Include="..\..\src\PerfOverlay\PerfFrameTrace.cs" Link="src\PerfOverlay\PerfFrameTrace.cs" />
   </ItemGroup>
 
 </Project>

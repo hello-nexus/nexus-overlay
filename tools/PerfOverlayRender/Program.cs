@@ -84,15 +84,15 @@ foreach (var scalePercent in new[] { 100, 150 })
         WritePng(Path.Combine(outDir, $"plate-{bgName}.png"), Sheet(tiles, bg), SheetW(tiles), SheetH(tiles));
 }
 
-// The frame-time graph is one point per tick, the worst frame of that second, so it scrolls at the same pace at any frame rate.
-// A stutter happens at tick 50; each row is the graph a few ticks later, at 60 and at 240 fps.
+// The frame-time graph draws every present live, one pixel column per slice of time, so it scrolls at the same pace at any frame rate.
+// A 140 ms stutter happens 0.5 s in; each tile is the graph a little later, at 60 and at 240 fps.
 {
     var preset = presets.Single(p => p.Name == "frames");
     var tiles = new List<(string Name, uint[] Pixels, int W, int H)>();
     foreach (var fps in new[] { 60, 240 })
     {
         var step = 1000.0 / fps;
-        PerfFeed Frames(int tick) => new()
+        PerfFeed Pacing(int tick) => new()
         {
             Game = true,
             Presenting = true,
@@ -102,14 +102,15 @@ foreach (var scalePercent in new[] { 100, 150 })
                 new PerfReading { Id = "fps", V = fps },
                 new PerfReading { Id = "fps.low1", V = fps * 0.7 },
                 new PerfReading { Id = "fps.avg", V = fps * 0.98 },
-                new PerfReading { Id = "frametime", V = step, Peak = tick == 50 ? 140 : step * (1.1 + 0.15 * Math.Sin(tick * 0.9)) },
+                new PerfReading { Id = "frametime", V = step },
             },
         };
-        foreach (var snapshot in new[] { 52, 56, 60, 64 })
+        foreach (var seconds in new[] { 1.0, 2.0, 3.0, 4.0 })
         {
             var state = new PerfOverlayState { Enabled = true, Layout = "stacked", GraphSize = "medium", ScalePercent = 100, Items = preset.Items.Select(Item).ToList() };
-            var (pixels, w, h) = Render(PerfOverlayConfig.From(state), 1.0, Frames, ticks: snapshot + 1);
-            tiles.Add(($"fps{fps}-tick{snapshot}", pixels, w, h));
+            var (trace, right) = Presents(fps, seconds, stutterAt: 0.5, stutterMs: 140);
+            var (pixels, w, h) = Render(PerfOverlayConfig.From(state), 1.0, Pacing, frames: trace, frameRight: right);
+            tiles.Add(($"fps{fps}-{seconds}s", pixels, w, h));
         }
     }
     foreach (var (bgName, bg) in new[] { ("gray", 0x808080u), ("white", 0xFFFFFFu) })
@@ -174,8 +175,33 @@ static PerfItemState Item(string spec)
     };
 }
 
-static (uint[] Pixels, int W, int H) Render(PerfOverlayConfig config, double scale, Func<int, PerfFeed>? feeds = null, int ticks = 4)
+// Presents at a steady rate with mild jitter for the given seconds, one stutter included; the right edge is the newest.
+static (PerfFrameTrace Trace, long Right) Presents(int fps, double seconds, double stutterAt = -1, double stutterMs = 0)
 {
+    var trace = new PerfFrameTrace();
+    var ago = new List<float>();
+    var ms = new List<float>();
+    var step = 1000.0 / fps;
+    var t = 0.0;
+    var i = 0;
+    while (t < seconds * 1000)
+    {
+        var frame = stutterAt >= 0 && t < stutterAt * 1000 && t + step >= stutterAt * 1000 ? stutterMs : step * (1 + 0.12 * Math.Sin(i++ * 0.9));
+        t += frame;
+        ms.Add((float)frame);
+        ago.Add((float)t);
+    }
+    var total = (float)t;
+    for (var k = 0; k < ago.Count; k++) ago[k] = total - ago[k];
+    var now = 1_000_000_000_000L;
+    trace.Add(now, 1, ago.ToArray(), ms.ToArray());
+    return (trace, now);
+}
+
+static (uint[] Pixels, int W, int H) Render(PerfOverlayConfig config, double scale, Func<int, PerfFeed>? feeds = null, int ticks = 4,
+    PerfFrameTrace? frames = null, long frameRight = 0)
+{
+    if (frames is null) (frames, frameRight) = Presents(144, 6, stutterAt: 4, stutterMs: 31);
     feeds ??= Feed;
     using var atlas = new PerfGlyphAtlas(scale, config.Outline);
     atlas.Prewarm();
@@ -198,7 +224,7 @@ static (uint[] Pixels, int W, int H) Render(PerfOverlayConfig config, double sca
     }
     var layout = PerfOverlayLayout.Compile(config, present, widen, cores, scale, atlas.Measure, atlas.Metrics);
     var buffer = new uint[layout.Width * layout.Height];
-    var painter = new PerfPainter { Config = config, Atlas = atlas, Items = items };
+    var painter = new PerfPainter { Config = config, Atlas = atlas, Items = items, Frames = frames, FrameRight = frameRight };
     unsafe
     {
         fixed (uint* p = buffer) painter.Render(layout, p, full: true);
@@ -231,7 +257,7 @@ static PerfFeed Feed(int tick)
             new PerfReading { Id = "fps", V = 142.3 },
             new PerfReading { Id = "fps.low1", V = 98.1 },
             new PerfReading { Id = "fps.avg", V = 131.4 },
-            new PerfReading { Id = "frametime", V = 7.04, Peak = tick == 2 ? 31 : 7.9 },
+            new PerfReading { Id = "frametime", V = 7.04 },
             new PerfReading { Id = "gpu.load", V = 37 + tick },
             new PerfReading { Id = "gpu.temp", V = 64, Level = "ok" },
             new PerfReading { Id = "gpu.hotspot", V = 71 },
