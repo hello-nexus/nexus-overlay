@@ -521,7 +521,7 @@ public class PerfVisibilityTests
         var vis = new PerfVisibility();
         Assert.True(vis.Visible(Games, InGameFeed, shown: false, feedMisses: 0, nowMs: 10_000));
 
-        // Alt-tab out: grace starts at t=11_000 and holds up to t=13_999.
+        // Alt-tab out: grace starts and holds until GraceMs elapses.
         Assert.True(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 11_000));
         Assert.True(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 11_000 + PerfVisibility.GraceMs - 1));
 
