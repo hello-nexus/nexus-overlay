@@ -60,6 +60,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
     private bool[] _present = Array.Empty<bool>();
     private bool[] _widen = Array.Empty<bool>();
     private readonly PerfPainter _painter = new();
+    private readonly PerfVisibility _visibility = new();
     private readonly Action _tickAction;
     private IntPtr _memDc;
     private IntPtr _surface;
@@ -279,7 +280,7 @@ internal sealed unsafe class PerfOverlayWindow : IWin32WindowOwner
         ArmCadence();
         var feed = _fetch();
         _feedMisses = feed is null ? _feedMisses + 1 : 0;
-        if (!PerfVisibility.Visible(_config, feed is not null, _shown, _feedMisses))
+        if (!_visibility.Visible(_config, feed, _shown, _feedMisses, Environment.TickCount64))
         {
             Hide();
             return;

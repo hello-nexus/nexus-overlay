@@ -3,6 +3,8 @@ using System.Collections.Generic;
 
 namespace Nexus.Overlay.PerfOverlay;
 
+internal enum PerfOverlayMode { Off, Always, Games }
+
 internal enum PerfCorner { TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight }
 
 internal enum PerfLayoutKind { Stacked, Strip }
@@ -41,7 +43,9 @@ internal sealed record PerfOverlayConfig
     public const uint DefaultValueColor = 0xFFFF8A1F;
     public const uint DefaultLabelColor = 0xFFC9CED8;
 
-    public bool Enabled { get; init; }
+    public PerfOverlayMode Mode { get; init; }
+    /// <summary>The overlay thread should run: either the mode is non-off or the Customize modal holds the editing lease.</summary>
+    public bool Active => Mode != PerfOverlayMode.Off || Editing;
     public string DisplayId { get; init; } = "";
     public bool HideFromCapture { get; init; }
     public PerfCorner Corner { get; init; }
@@ -67,7 +71,7 @@ internal sealed record PerfOverlayConfig
     {
         if (other is null) return false;
         if (ReferenceEquals(this, other)) return true;
-        return Enabled == other.Enabled && DisplayId == other.DisplayId && HideFromCapture == other.HideFromCapture
+        return Mode == other.Mode && DisplayId == other.DisplayId && HideFromCapture == other.HideFromCapture
             && Corner == other.Corner && OffsetX == other.OffsetX && OffsetY == other.OffsetY && ScalePercent == other.ScalePercent
             && Layout == other.Layout && ValueColor == other.ValueColor && LabelColor == other.LabelColor
             && Outline == other.Outline && PlateOpacity == other.PlateOpacity
@@ -78,7 +82,7 @@ internal sealed record PerfOverlayConfig
     public override int GetHashCode()
     {
         var h = new HashCode();
-        h.Add(Enabled);
+        h.Add(Mode);
         h.Add(DisplayId);
         h.Add(Corner);
         h.Add(Layout);
@@ -107,7 +111,12 @@ internal sealed record PerfOverlayConfig
         }
         return new PerfOverlayConfig
         {
-            Enabled = s.Enabled,
+            Mode = s.Mode switch
+            {
+                "always" => PerfOverlayMode.Always,
+                "games" => PerfOverlayMode.Games,
+                _ => PerfOverlayMode.Off,
+            },
             DisplayId = s.DisplayId ?? "",
             HideFromCapture = s.HideFromCapture,
             Corner = s.Corner switch
@@ -433,12 +442,67 @@ internal sealed class PerfItemRuntime
     }
 }
 
-internal static class PerfVisibility
+internal sealed class PerfVisibility
 {
     /// <summary>Polls in a row that may fail before a shown overlay hides.</summary>
     public const int MaxFeedMisses = 10;
+    /// <summary>Hold time after a game loses focus or stops presenting before hiding, so alt-tab does not flicker.</summary>
+    public const long GraceMs = 3000;
 
-    /// <summary>On screen while on with a fresh feed; a slow or missed poll keeps the last frame up until the service stays gone.</summary>
-    public static bool Visible(PerfOverlayConfig c, bool hasFeed, bool shown, int feedMisses) =>
-        c.Enabled && (hasFeed || (shown && feedMisses < MaxFeedMisses));
+    private bool _graceArmed;
+    private long _lostSinceMs = -1;
+
+    /// <summary>On screen while active with a fresh feed (and in a presenting game in games mode, with grace before hiding); editing always shows.</summary>
+    public bool Visible(PerfOverlayConfig c, PerfFeed? feed, bool shown, int feedMisses, long nowMs)
+    {
+        if (!c.Active)
+        {
+            _graceArmed = false;
+            _lostSinceMs = -1;
+            return false;
+        }
+        if (feed is null)
+        {
+            if (!shown || feedMisses >= MaxFeedMisses)
+            {
+                _graceArmed = false;
+                _lostSinceMs = -1;
+                return false;
+            }
+            if (c.Mode == PerfOverlayMode.Games && !c.Editing && _lostSinceMs >= 0 && nowMs - _lostSinceMs >= GraceMs)
+            {
+                _graceArmed = false;
+                _lostSinceMs = -1;
+                return false;
+            }
+            return true;
+        }
+        if (c.Editing || c.Mode == PerfOverlayMode.Always)
+        {
+            _graceArmed = false;
+            _lostSinceMs = -1;
+            return true;
+        }
+        if (feed.Game && feed.Presenting)
+        {
+            _graceArmed = true;
+            _lostSinceMs = -1;
+            return true;
+        }
+        if (!shown || !_graceArmed)
+        {
+            _graceArmed = false;
+            _lostSinceMs = -1;
+            return false;
+        }
+        if (_lostSinceMs < 0)
+        {
+            _lostSinceMs = nowMs;
+            return true;
+        }
+        if (nowMs - _lostSinceMs < GraceMs) return true;
+        _graceArmed = false;
+        _lostSinceMs = -1;
+        return false;
+    }
 }

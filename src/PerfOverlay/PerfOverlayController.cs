@@ -27,7 +27,7 @@ internal sealed class PerfOverlayController
     public void Apply(Func<PerfFeed?> fetch, Func<long, PerfFrames?> fetchFrames, PerfOverlayState? state)
     {
         var config = PerfOverlayConfig.From(state);
-        if (!config.Enabled)
+        if (!config.Active)
         {
             Stop();
             return;

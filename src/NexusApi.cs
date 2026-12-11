@@ -197,7 +197,7 @@ internal sealed class OverlayState
 /// <summary>The perfOverlay block of /overlay/state; names mirror the service DTO.</summary>
 internal sealed class PerfOverlayState
 {
-    public bool Enabled { get; set; }
+    public string Mode { get; set; } = "off";
     public string DisplayId { get; set; } = "";
     public bool HideFromCapture { get; set; }
     public string Corner { get; set; } = "top-left";

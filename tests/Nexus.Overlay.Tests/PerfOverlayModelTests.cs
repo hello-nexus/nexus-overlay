@@ -9,7 +9,7 @@ public class PerfOverlayModelTests
 {
     private static PerfOverlayConfig Config(params (string Id, string Show)[] items) => PerfOverlayConfig.From(new PerfOverlayState
     {
-        Enabled = true,
+        Mode = "always",
         Items = items.Select(i => PerfTestData.Item(i.Id + ":" + i.Show)).ToList(),
     });
 
@@ -17,7 +17,7 @@ public class PerfOverlayModelTests
     public void State_block_parses_and_normalizes()
     {
         const string json = """
-            {"perfOverlay":{"enabled":true,"displayId":"MON-1","hideFromCapture":true,"corner":"bottom-center",
+            {"perfOverlay":{"mode":"games","displayId":"MON-1","hideFromCapture":true,"corner":"bottom-center",
              "offsetX":900,"offsetY":12,"scalePercent":900,"layout":"strip","valueColor":"#112233","labelColor":"nope",
              "outline":false,"plateOpacity":70,"thresholdColors":false,"graphSize":"large",
              "items":[{"id":"gpu.load","label":"GPU","metric":"gpu.load","show":"bar","color":"#00FF00","unit":"%","subLabel":"LOAD","format":"percent","template":"100"},
@@ -26,7 +26,8 @@ public class PerfOverlayModelTests
             """;
         var state = JsonSerializer.Deserialize(json, ApiJson.Default.OverlayState)!;
         var c = PerfOverlayConfig.From(state.PerfOverlay);
-        Assert.True(c.Enabled);
+        Assert.Equal(PerfOverlayMode.Games, c.Mode);
+        Assert.True(c.Active);
         Assert.Equal(PerfCorner.BottomCenter, c.Corner);
         Assert.Equal("MON-1", c.DisplayId);
         Assert.True(c.HideFromCapture);
@@ -68,7 +69,8 @@ public class PerfOverlayModelTests
         var state = JsonSerializer.Deserialize("{}", ApiJson.Default.OverlayState)!;
         Assert.Null(state.PerfOverlay);
         var c = PerfOverlayConfig.From(state.PerfOverlay);
-        Assert.False(c.Enabled);
+        Assert.Equal(PerfOverlayMode.Off, c.Mode);
+        Assert.False(c.Active);
         Assert.Equal(PerfCorner.TopLeft, c.Corner);
         Assert.Empty(c.Items);
     }
@@ -449,7 +451,7 @@ public class PerfOverlayModelTests
     [Fact]
     public void The_editing_flag_parses_changes_equality_but_not_the_compiled_look()
     {
-        var on = JsonSerializer.Deserialize("""{"perfOverlay":{"enabled":true,"editing":true,"items":[{"id":"fps","show":"number"}]}}""", ApiJson.Default.OverlayState)!;
+        var on = JsonSerializer.Deserialize("""{"perfOverlay":{"mode":"always","editing":true,"items":[{"id":"fps","show":"number"}]}}""", ApiJson.Default.OverlayState)!;
         var editing = PerfOverlayConfig.From(on.PerfOverlay);
         Assert.True(editing.Editing);
         var plain = editing with { Editing = false };
@@ -460,35 +462,98 @@ public class PerfOverlayModelTests
 
 public class PerfVisibilityTests
 {
-    private static readonly PerfOverlayConfig On = new() { Enabled = true };
+    private static readonly PerfOverlayConfig Off = new() { Mode = PerfOverlayMode.Off };
+    private static readonly PerfOverlayConfig Always = new() { Mode = PerfOverlayMode.Always };
+    private static readonly PerfOverlayConfig Games = new() { Mode = PerfOverlayMode.Games };
+    private static readonly PerfFeed DesktopFeed = new() { Game = false, Presenting = false };
+    private static readonly PerfFeed GameOnlyFeed = new() { Game = true, Presenting = false };
+    private static readonly PerfFeed PresentingOnlyFeed = new() { Game = false, Presenting = true };
+    private static readonly PerfFeed InGameFeed = new() { Game = true, Presenting = true };
 
     [Fact]
-    public void Off_never_shows()
+    public void Off_never_shows_outside_editing()
     {
-        Assert.False(PerfVisibility.Visible(new PerfOverlayConfig(), hasFeed: true, shown: true, feedMisses: 0));
+        var vis = new PerfVisibility();
+        Assert.False(vis.Visible(Off, InGameFeed, shown: true, feedMisses: 0, nowMs: 1000));
     }
 
     [Fact]
-    public void On_with_a_feed_shows_without_a_game_in_front()
+    public void Always_with_a_feed_shows_without_a_game_in_front()
     {
-        Assert.True(PerfVisibility.Visible(On, hasFeed: true, shown: false, feedMisses: 0));
+        var vis = new PerfVisibility();
+        Assert.True(vis.Visible(Always, DesktopFeed, shown: false, feedMisses: 0, nowMs: 1000));
     }
 
     [Fact]
     public void A_missed_poll_keeps_the_last_frame_up()
     {
-        Assert.True(PerfVisibility.Visible(On, hasFeed: false, shown: true, feedMisses: PerfVisibility.MaxFeedMisses - 1));
+        var vis = new PerfVisibility();
+        Assert.True(vis.Visible(Always, feed: null, shown: true, feedMisses: PerfVisibility.MaxFeedMisses - 1, nowMs: 1000));
     }
 
     [Fact]
     public void A_service_that_stays_gone_hides_it()
     {
-        Assert.False(PerfVisibility.Visible(On, hasFeed: false, shown: true, feedMisses: PerfVisibility.MaxFeedMisses));
+        var vis = new PerfVisibility();
+        Assert.False(vis.Visible(Always, feed: null, shown: true, feedMisses: PerfVisibility.MaxFeedMisses, nowMs: 1000));
     }
 
     [Fact]
     public void Nothing_to_draw_before_the_first_feed()
     {
-        Assert.False(PerfVisibility.Visible(On, hasFeed: false, shown: false, feedMisses: 1));
+        var vis = new PerfVisibility();
+        Assert.False(vis.Visible(Always, feed: null, shown: false, feedMisses: 1, nowMs: 1000));
+    }
+
+    [Fact]
+    public void Games_mode_requires_both_game_and_presenting_to_show()
+    {
+        var vis = new PerfVisibility();
+        Assert.False(vis.Visible(Games, DesktopFeed, shown: false, feedMisses: 0, nowMs: 1000));
+        Assert.False(vis.Visible(Games, GameOnlyFeed, shown: false, feedMisses: 0, nowMs: 2000));
+        Assert.False(vis.Visible(Games, PresentingOnlyFeed, shown: false, feedMisses: 0, nowMs: 3000));
+        Assert.True(vis.Visible(Games, InGameFeed, shown: false, feedMisses: 0, nowMs: 4000));
+    }
+
+    [Fact]
+    public void Games_mode_holds_for_grace_before_hiding_and_re_shows_immediately()
+    {
+        var vis = new PerfVisibility();
+        Assert.True(vis.Visible(Games, InGameFeed, shown: false, feedMisses: 0, nowMs: 10_000));
+
+        // Alt-tab out: grace starts at t=11_000 and holds up to t=13_999.
+        Assert.True(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 11_000));
+        Assert.True(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 11_000 + PerfVisibility.GraceMs - 1));
+
+        // Returning before grace expires cancels it without hiding.
+        Assert.True(vis.Visible(Games, InGameFeed, shown: true, feedMisses: 0, nowMs: 11_000 + PerfVisibility.GraceMs));
+
+        // Losing presenting starts a fresh grace window, then hides at GraceMs.
+        Assert.True(vis.Visible(Games, GameOnlyFeed, shown: true, feedMisses: 0, nowMs: 20_000));
+        Assert.True(vis.Visible(Games, GameOnlyFeed, shown: true, feedMisses: 0, nowMs: 20_000 + PerfVisibility.GraceMs - 1));
+        Assert.False(vis.Visible(Games, GameOnlyFeed, shown: true, feedMisses: 0, nowMs: 20_000 + PerfVisibility.GraceMs));
+
+        // Once hidden, returning to a presenting game shows immediately.
+        Assert.True(vis.Visible(Games, InGameFeed, shown: false, feedMisses: 0, nowMs: 25_000));
+    }
+
+    [Fact]
+    public void Editing_lease_shows_regardless_of_mode_and_hides_immediately_when_done_on_desktop()
+    {
+        var vis = new PerfVisibility();
+        Assert.True(vis.Visible(Off with { Editing = true }, DesktopFeed, shown: false, feedMisses: 0, nowMs: 1000));
+        Assert.False(vis.Visible(Off, DesktopFeed, shown: true, feedMisses: 0, nowMs: 2000));
+
+        Assert.True(vis.Visible(Games with { Editing = true }, DesktopFeed, shown: false, feedMisses: 0, nowMs: 3000));
+        // Closing Customize on desktop in games mode hides right away instead of waiting out the grace period.
+        Assert.False(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 4000));
+    }
+
+    [Fact]
+    public void Switching_from_always_to_games_on_desktop_hides_immediately()
+    {
+        var vis = new PerfVisibility();
+        Assert.True(vis.Visible(Always, DesktopFeed, shown: false, feedMisses: 0, nowMs: 1000));
+        Assert.False(vis.Visible(Games, DesktopFeed, shown: true, feedMisses: 0, nowMs: 2000));
     }
 }

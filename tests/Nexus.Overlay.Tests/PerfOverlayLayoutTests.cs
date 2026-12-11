@@ -17,7 +17,7 @@ public class PerfOverlayLayoutTests
 
     private static PerfOverlayConfig Config(string layout, params string[] specs) => PerfOverlayConfig.From(new PerfOverlayState
     {
-        Enabled = true,
+        Mode = "always",
         Layout = layout,
         Items = specs.Select(PerfTestData.Item).ToList(),
     });
@@ -394,7 +394,7 @@ public class PerfOverlayLayoutTests
     }
 
     private static PerfOverlayConfig CustomConfig(string layout, params PerfItemState[] items) =>
-        PerfOverlayConfig.From(new PerfOverlayState { Enabled = true, Layout = layout, Items = items.ToList() });
+        PerfOverlayConfig.From(new PerfOverlayState { Mode = "always", Layout = layout, Items = items.ToList() });
 
     [Fact]
     public void Consecutive_items_with_one_label_share_a_line_whatever_their_source_and_a_bar_gets_its_own_line_under_it()

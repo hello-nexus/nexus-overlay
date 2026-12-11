@@ -30,7 +30,7 @@ foreach (var scalePercent in new[] { 100, 150 })
     {
         var state = new PerfOverlayState
         {
-            Enabled = true,
+            Mode = "always",
             Layout = layoutName,
             PlateOpacity = preset.Opacity,
             GraphSize = size,
@@ -56,7 +56,7 @@ foreach (var scalePercent in new[] { 100, 150 })
         var preset = presets.Single(p => p.Name == name);
         var state = new PerfOverlayState
         {
-            Enabled = true,
+            Mode = "always",
             Editing = true,
             Layout = layoutName,
             PlateOpacity = preset.Opacity,
@@ -76,7 +76,7 @@ foreach (var scalePercent in new[] { 100, 150 })
     foreach (var opacity in new[] { 0, 30, 60, 100 })
     {
         var preset = presets.Single(p => p.Name == "standard");
-        var state = new PerfOverlayState { Enabled = true, Layout = "stacked", PlateOpacity = opacity, GraphSize = "medium", ScalePercent = 100, Items = preset.Items.Select(Item).ToList() };
+        var state = new PerfOverlayState { Mode = "always", Layout = "stacked", PlateOpacity = opacity, GraphSize = "medium", ScalePercent = 100, Items = preset.Items.Select(Item).ToList() };
         var (pixels, w, h) = Render(PerfOverlayConfig.From(state), 1.0);
         tiles.Add(("plate-" + opacity, pixels, w, h));
     }
@@ -107,7 +107,7 @@ foreach (var scalePercent in new[] { 100, 150 })
         };
         foreach (var seconds in new[] { 1.0, 2.0, 3.0, 4.0 })
         {
-            var state = new PerfOverlayState { Enabled = true, Layout = "stacked", GraphSize = "medium", ScalePercent = 100, Items = preset.Items.Select(Item).ToList() };
+            var state = new PerfOverlayState { Mode = "always", Layout = "stacked", GraphSize = "medium", ScalePercent = 100, Items = preset.Items.Select(Item).ToList() };
             var (trace, right) = Presents(fps, seconds, stutterAt: 0.5, stutterMs: 140);
             var (pixels, w, h) = Render(PerfOverlayConfig.From(state), 1.0, Pacing, frames: trace, frameRight: right);
             tiles.Add(($"fps{fps}-{seconds}s", pixels, w, h));
@@ -126,7 +126,7 @@ foreach (var editing in new[] { false, true })
     {
         var state = new PerfOverlayState
         {
-            Enabled = true,
+            Mode = "always",
             Editing = editing,
             Layout = layoutName,
             PlateOpacity = 60,
