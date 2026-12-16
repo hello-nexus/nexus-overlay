@@ -92,6 +92,10 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     // this array instead of enumerating _instances.
     private static Native.RECT[] _kioskRects = Array.Empty<Native.RECT>();
     private static int _nextInstanceId;
+    // Explorer raises Shell_SecondaryTrayWnd above a WS_EX_NOACTIVATE topmost
+    // kiosk when the main taskbar is used; re-asserting topmost on foreground
+    // changes covers it again without hiding shell windows.
+    private static IntPtr _foregroundHook;
 
     /// <summary>Snapshot of every open kiosk's monitor rect.</summary>
     internal static Native.RECT[] KioskRects => _kioskRects;
@@ -273,6 +277,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             // or non-topmost one would show it. Never on the primary display.
             if (!_isPrimary && (seeThrough || !topmost)) _taskbarGuard = PanelTaskbarGuard.Start(Hwnd);
             if (!topmost) ApplyZOrder();
+            SyncForegroundHook();
             StartWebView2Init();
 
             // When reserveMonitor is on, guard the panel monitor: relocate any
@@ -376,7 +381,59 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             }
         }
         ApplyZOrder();
-        if (changed) Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        if (changed)
+        {
+            SyncForegroundHook();
+            Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        }
+    }
+
+    private bool NeedsForegroundTopmostReassert
+        => !_disposed && Hwnd != IntPtr.Zero && !_isPrimary && !_seeThrough && _input.Topmost;
+
+    private static void SyncForegroundHook()
+    {
+        var needed = false;
+        foreach (var kv in _instances)
+        {
+            if (kv.Value.NeedsForegroundTopmostReassert) { needed = true; break; }
+        }
+        if (needed && _foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = Native.SetWinEventHook(
+                Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, &OnForegroundChanged, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+            if (_foregroundHook != IntPtr.Zero)
+                Log.Info($"panel-kiosk foreground topmost hook installed hook=0x{_foregroundHook:X}");
+            else
+                Log.Warn("panel-kiosk foreground topmost hook install failed");
+        }
+        else if (!needed && _foregroundHook != IntPtr.Zero)
+        {
+            Native.UnhookWinEvent(_foregroundHook);
+            Log.Info($"panel-kiosk foreground topmost hook removed hook=0x{_foregroundHook:X}");
+            _foregroundHook = IntPtr.Zero;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static void OnForegroundChanged(
+        IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
+    {
+        if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+        try
+        {
+            foreach (var kv in _instances)
+            {
+                var kiosk = kv.Value;
+                if (!kiosk.NeedsForegroundTopmostReassert) continue;
+                kiosk.ApplyZOrder();
+            }
+        }
+        catch
+        {
+            // Never let a managed exception unwind into native WinEvent frames under AOT.
+        }
     }
 
     private void ApplyZOrder()
@@ -638,6 +695,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private void PromoteToPrimary()
     {
         _isPrimary = true;
+        SyncForegroundHook();
         SetMonitorGuard(false);
         _taskbarGuard?.Dispose();
         _taskbarGuard = null;
@@ -1220,6 +1278,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_disposed) return;
         _disposed = true;
         _instances.TryRemove(_instanceId, out _);
+        SyncForegroundHook();
         SnapshotKioskRects();
         if (_touchGuardHeld)
         {
