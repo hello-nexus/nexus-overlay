@@ -59,6 +59,70 @@ public sealed class UserDataPathsTests : IDisposable
     }
 
     [Fact]
+    public void Migration_restores_each_item_before_copying_it()
+    {
+        var legacy = Path.Combine(_root, "legacy");
+        var dest = Path.Combine(_root, "new");
+        var hidden = Path.Combine(_root, "hidden");
+        var ls = Path.Combine("EBWebView", "Default", "Local Storage");
+        Write(Path.Combine(hidden, ls, "a"), "token");
+
+        // The locked folder reads as missing until the item is restored.
+        LegacyAccess Restore(string src)
+        {
+            if (!src.EndsWith("Local Storage", StringComparison.Ordinal)) return LegacyAccess.Absent;
+            Directory.CreateDirectory(Path.GetDirectoryName(src)!);
+            Directory.Move(Path.Combine(hidden, ls), src);
+            return LegacyAccess.Ready;
+        }
+
+        Assert.True(ProfileMigration.Run(legacy, dest, Ui, null, null, Restore));
+        Assert.Equal("token", File.ReadAllText(Path.Combine(dest, ls, "a")));
+        Assert.True(File.Exists(Path.Combine(dest, ProfileMigration.MarkerName)));
+    }
+
+    [Fact]
+    public void A_refused_item_is_skipped_once_and_logged_without_paths()
+    {
+        var dest = Path.Combine(_root, "new");
+        var log = new List<string>();
+        var calls = 0;
+        LegacyAccess Restore(string src) { calls++; return LegacyAccess.Refused; }
+
+        Assert.True(ProfileMigration.Run(Path.Combine(_root, "legacy"), dest, Ui, log.Add, null, Restore));
+        Assert.False(ProfileMigration.Run(Path.Combine(_root, "legacy"), dest, Ui, log.Add, null, Restore));
+
+        Assert.Equal(Ui.Length, calls);
+        Assert.Equal(Ui.Length, log.Count(l => l.Contains("skipped")));
+        Assert.DoesNotContain(log, l => l.Contains(_root));
+    }
+
+    [Fact]
+    public void No_legacy_state_leaves_no_marker_and_a_failed_restore_retries()
+    {
+        var dest = Path.Combine(_root, "new");
+        var marker = Path.Combine(dest, ProfileMigration.MarkerName);
+
+        Assert.False(ProfileMigration.Run(Path.Combine(_root, "legacy"), dest, Ui, null, null, _ => LegacyAccess.Absent));
+        Assert.False(File.Exists(marker));
+        Assert.False(ProfileMigration.Run(Path.Combine(_root, "legacy"), dest, Ui, null, null, _ => throw new IOException("busy")));
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public void Nothing_is_restored_for_an_item_the_new_profile_already_has()
+    {
+        var dest = Path.Combine(_root, "new");
+        foreach (var item in Ui) Write(Path.Combine(dest, item.Rel, "a"), "new");
+
+        var calls = 0;
+
+        ProfileMigration.Run(Path.Combine(_root, "legacy"), dest, Ui, null, null, _ => { calls++; return LegacyAccess.Ready; });
+
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
     public void Widget_migration_copies_local_state_file_and_network_cookies()
     {
         var legacy = Path.Combine(_root, "legacy");
