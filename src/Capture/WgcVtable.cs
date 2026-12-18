@@ -57,6 +57,14 @@ internal static class WgcVtable
     public const int Session2_get_IsCursorCaptureEnabled = 6;
     public const int Session2_put_IsCursorCaptureEnabled = 7;
 
+    // IGraphicsCaptureSession5: MinUpdateInterval is a TimeSpan in 100 ns ticks. The compositor default interval
+    // decimates frames that land off its grid, so the pump sets it low and does its own pacing.
+    public static readonly Guid IID_IGraphicsCaptureSession5 =
+        new("67C0EA62-1F85-5061-925A-239BE0AC09CB");
+    public const int Session5_get_MinUpdateInterval = 6;
+    public const int Session5_put_MinUpdateInterval = 7;
+    public const long CaptureMinUpdateIntervalTicks = 10_000;
+
     // IClosable (windows.foundation.h:1291).
     public static readonly Guid IID_IClosable =
         new("30d5a829-7fa4-4026-83bb-d75bae4ea99e");

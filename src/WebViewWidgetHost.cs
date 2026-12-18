@@ -33,7 +33,6 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
            || id == (IntPtr)(long)TimerBackSwipe.ToUInt64() || id == (IntPtr)(long)TimerNavError.ToUInt64();
     private const uint WatchdogPollMs = 500;
     private const uint WS_DISABLED = 0x08000000u;
-    private const int PermissionStateDeny = 2;
     private const int WebErrorOperationCanceled = 14;
     private const int ProcessFailedBrowserExited = 0;
     private const int ProcessFailedRenderExited = 1;
@@ -45,6 +44,9 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
 
     private static readonly ConcurrentDictionary<long, WebViewWidgetHost> Hosts = new();
     private static readonly ConcurrentDictionary<long, NativeView> Views = new();
+    private static bool _savesInProfileWarned;
+    private static bool _profileBindingWarned;
+    private static IntPtr _permissionResetHandler;
     private static long _nextKey;
 
     private sealed class NativeView
@@ -54,6 +56,7 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
         public required WebViewWidgetHost Host;
         public required WidgetViewSpec Spec;
         public readonly LongPressGate LongPress = new();
+        public readonly MediaOriginResets MediaResets = new();
         public readonly LongPressGate BackSwipe = new(BackSwipeGapMs);
         public IntPtr Container;
         public IntPtr Controller;
@@ -173,10 +176,31 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
                         Wv2.Wv2_Navigate(nav.Core, action.Spec!.Url);
                     }
                     break;
+                case WidgetActionKind.Reload:
+                    if (_byId.TryGetValue(action.Id, out var rel) && rel.Ready)
+                    {
+                        // A reload would cancel an in-flight navigation to the configured url and reload the old page.
+                        if (rel.Home.IsPending && _registry.ConfiguredUrl(action.Id) is { } pendingUrl) Wv2.Wv2_Navigate(rel.Core, pendingUrl);
+                        else Wv2.Wv2_Reload(rel.Core);
+                    }
+                    break;
                 case WidgetActionKind.Layout:
                     if (_byId.TryGetValue(action.Id, out var lay))
                     {
+                        var previousMedia = lay.Spec.Media;
                         lay.Spec = action.Spec!;
+                        if (previousMedia != lay.Spec.Media)
+                        {
+                            Log.Info($"webview-widget media {(lay.Spec.Media ? "on" : "off")} id={lay.Id}");
+                            if (!lay.Spec.Media) lay.MediaResets.Clear();
+                            else if (lay.Ready)
+                            {
+                                // The committed page and the target of a navigation still in flight can differ; the set dedupes.
+                                var source = Wv2.Wv2_get_Source(lay.Core);
+                                if (source is not null) ResetMediaPermissions(lay, source);
+                                ResetMediaPermissions(lay, _registry.ConfiguredUrl(lay.Id) ?? lay.Spec.Url);
+                            }
+                        }
                         ApplyLayout(lay);
                     }
                     break;
@@ -284,6 +308,18 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
             if (v.EditFocus.Focused && IsLive(v)) return v;
         }
         return null;
+    }
+
+    private bool _hostHidden;
+
+    /// <summary>Follows the kiosk's visibility; views laid out while hidden stay hidden until shown.</summary>
+    public void SetHostVisible(bool visible)
+    {
+        _hostHidden = !visible;
+        foreach (var v in _byId.Values)
+        {
+            if (v.Ready && !v.Destroyed && v.AppliedShown) Wv2.Ctrl_put_IsVisible(v.Controller, visible);
+        }
     }
 
     public void OnKioskDeactivated()
@@ -543,6 +579,7 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
         };
         Views[view.Key] = view;
         _byId[spec.Id] = view;
+        Log.Info($"webview-widget media {(spec.Media ? "on" : "off")} id={spec.Id}");
         Post(WebViewWidgetProtocol.BuildState(spec.Id, "loading", null, false));
 
         if (_env == IntPtr.Zero) EnsureEnv();
@@ -613,6 +650,62 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
         view.Home.Expect();
         var hr = Wv2.Wv2_Navigate(view.Core, url);
         Log.Info($"webview-widget view ready navigate hr=0x{hr:X8} url={LogRedact.Url(url)}");
+    }
+
+    /// <summary>
+    /// A saved per-origin permission state in the shared profile suppresses PermissionRequested. For a media
+    /// view, reset microphone and camera to default once per origin it reaches (created, flipped on,
+    /// navigated, redirected). Fire and forget; navigation does not wait on the completion.
+    /// </summary>
+    private static void ResetMediaPermissions(NativeView view, string url)
+    {
+        if (!view.Spec.Media) return;
+        var origin = WebViewWidgetProtocol.MediaOrigin(url);
+        if (origin is null || !view.MediaResets.ShouldAttempt(origin)) return;
+        var firstAttempt = view.MediaResets.Attempts(origin) == 0;
+        var allOk = false;
+        IntPtr core13 = IntPtr.Zero, profile = IntPtr.Zero, profile4 = IntPtr.Zero;
+        try
+        {
+            core13 = Wv2.QueryInterface(view.Core, Wv2.IID_ICoreWebView2_13);
+            if (core13 == IntPtr.Zero) { WarnProfileBinding("ICoreWebView2_13"); return; }
+            if (WebView2Native.Failed(Wv2.Wv2_13_get_Profile(core13, out profile)) || profile == IntPtr.Zero) { WarnProfileBinding("get_Profile"); return; }
+            profile4 = Wv2.QueryInterface(profile, Wv2.IID_ICoreWebView2Profile4);
+            if (profile4 == IntPtr.Zero) { WarnProfileBinding("ICoreWebView2Profile4"); return; }
+            if (_permissionResetHandler == IntPtr.Zero) _permissionResetHandler = WebView2Callbacks.CreateSetPermissionStateCompletedHandler(&OnPermissionResetCompletedStatic);
+            allOk = true;
+            foreach (var kind in new[] { WebViewWidgetProtocol.PermissionKindMicrophone, WebViewWidgetProtocol.PermissionKindCamera })
+            {
+                var hr = Wv2.Profile4_SetPermissionState(profile4, kind, origin, WebViewWidgetProtocol.PermissionStateDefault, _permissionResetHandler);
+                var ok = !WebView2Native.Failed(hr);
+                if (ok || firstAttempt) Log.Info($"webview-widget media reset origin={origin} kind={kind} hr=0x{hr:X8}");
+                allOk &= ok;
+            }
+        }
+        catch (Exception ex) { Log.Error($"webview-widget media reset: {ex.Message}"); }
+        finally
+        {
+            // Done only when both kinds were accepted; a failure is retried on later navigations up to the attempt cap.
+            view.MediaResets.RecordResult(origin, allOk);
+            if (profile4 != IntPtr.Zero) Wv2.Release(profile4);
+            if (profile != IntPtr.Zero) Wv2.Release(profile);
+            if (core13 != IntPtr.Zero) Wv2.Release(core13);
+        }
+    }
+
+    private static void WarnProfileBinding(string missing)
+    {
+        if (_profileBindingWarned) return;
+        _profileBindingWarned = true;
+        Log.Warn($"webview-widget cannot reset saved media permissions: {missing} unavailable");
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static int OnPermissionResetCompletedStatic(IntPtr self, int errorCode)
+    {
+        try { Log.Info($"webview-widget media reset completed hr=0x{errorCode:X8}"); }
+        catch { }
+        return WebView2Native.S_OK;
     }
 
     private static void ConfigureSettings(IntPtr core)
@@ -746,11 +839,12 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
         }
 
         var rectChanged = !view.AppliedShown || view.AppliedRect != px;
+        var sizeChanged = !view.AppliedShown || view.AppliedRect.Width != px.Width || view.AppliedRect.Height != px.Height;
         if (rectChanged)
         {
             var flags = Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW | (view.AppliedShown ? Native.SWP_NOZORDER : 0u);
             Native.SetWindowPos(view.Container, Native.HWND_TOP, px.Left, px.Top, px.Width, px.Height, flags);
-            if (!view.AppliedShown || view.AppliedRect.Width != px.Width || view.AppliedRect.Height != px.Height)
+            if (sizeChanged)
             {
                 Wv2.Ctrl_put_Bounds(view.Controller, new Native.RECT { Left = 0, Top = 0, Right = px.Width, Bottom = px.Height });
             }
@@ -758,8 +852,9 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
             Wv2.Ctrl_NotifyParentWindowPositionChanged(view.Controller);
         }
 
+        // The region is window-relative, so a move alone keeps it.
         var (rx, ry) = WebViewWidgetProtocol.MapRadius(view.Spec.Radius, _viewportW, _viewportH, client.Width, client.Height);
-        if (rectChanged || rx != view.AppliedRadiusX || ry != view.AppliedRadiusY)
+        if (sizeChanged || rx != view.AppliedRadiusX || ry != view.AppliedRadiusY)
         {
             ApplyRegion(view, px, rx, ry);
             view.AppliedRadiusX = rx;
@@ -768,7 +863,7 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
 
         if (!view.AppliedShown)
         {
-            Wv2.Ctrl_put_IsVisible(view.Controller, true);
+            Wv2.Ctrl_put_IsVisible(view.Controller, !_hostHidden);
             view.AppliedShown = true;
         }
     }
@@ -892,6 +987,7 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
                 Log.Info($"webview-widget blocked navigation {LogRedact.Url(uri)}");
                 return WebView2Native.S_OK;
             }
+            ResetMediaPermissions(view, uri!);
             view.Nav.OnNavigationStarting();
             view.EditFocus.OnNavigationStarting();
             view.Host.UpdateActivation();
@@ -970,7 +1066,18 @@ internal sealed unsafe class WebViewWidgetHost : IWin32WindowOwner, IDisposable
     {
         try
         {
-            if (args != IntPtr.Zero) Wv2.PermissionArgs_put_State(args, PermissionStateDeny);
+            if (args == IntPtr.Zero) return WebView2Native.S_OK;
+            var media = Views.TryGetValue(WebView2Callbacks.GetUserData(self), out var view) && view.Spec.Media;
+            Wv2.PermissionArgs_get_PermissionKind(args, out var kind);
+            var state = WebViewWidgetProtocol.PermissionDecision(media, kind);
+            // The widget views share one profile; an unsaved decision cannot leak to another view of the origin or outlive a revoke.
+            if (!Wv2.PermissionArgs_TryDisableSavesInProfile(args) && !_savesInProfileWarned)
+            {
+                _savesInProfileWarned = true;
+                Log.Warn("webview-widget could not disable SavesInProfile (runtime too old or the call failed); decisions are saved in the profile");
+            }
+            Wv2.PermissionArgs_put_State(args, state);
+            Log.Info($"webview-widget permission {(state == WebViewWidgetProtocol.PermissionStateAllow ? "allowed" : "denied")} kind={kind}");
         }
         catch (Exception ex) { Log.Error($"webview-widget Permission: {ex.Message}"); }
         return WebView2Native.S_OK;

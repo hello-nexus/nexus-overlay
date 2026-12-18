@@ -121,6 +121,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (_sessionLocked) Log.Info("panel-guard: session locked at startup; evictions suspended");
     }
 
+    public static bool IsSessionLocked => _sessionLocked;
+
     /// <summary>Handles WM_WTSSESSION_CHANGE (forwarded by the marshaler
     /// window). Unlock re-sweeps every guard so a window that landed on a
     /// panel during the locked span is relocated once it matters.</summary>

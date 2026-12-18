@@ -10,7 +10,7 @@ namespace Nexus.Overlay;
 internal readonly record struct WidgetRect(double X, double Y, double W, double H);
 
 /// <summary>One entry of the panel page's desired widget set.</summary>
-internal sealed record WidgetViewSpec(string Id, string Url, WidgetRect Rect, bool Interactive, bool Visible, double Radius = 0, double Zoom = 1, bool Immersive = false);
+internal sealed record WidgetViewSpec(string Id, string Url, WidgetRect Rect, bool Interactive, bool Visible, double Radius = 0, double Zoom = 1, bool Immersive = false, bool Media = false);
 
 /// <summary>A pixel rect inside the kiosk client area.</summary>
 internal readonly record struct WidgetPixelRect(int Left, int Top, int Width, int Height)
@@ -44,6 +44,7 @@ internal static class WebViewWidgetProtocol
     private const int MaxMessageChars = 64 * 1024;
     private const int MaxIdChars = 128;
     private const int MaxUrlChars = 2048;
+    private const int MaxHostChars = 253;
 
     /// <summary>
     /// Parses one bridge message. Anything malformed or of an unknown type
@@ -117,7 +118,7 @@ internal static class WebViewWidgetProtocol
             }
 
             views.Add(new WidgetViewSpec(id, url!, new WidgetRect(x, y, w, h),
-                Interactive: ReadBool(el, "interactive"), Visible: ReadBool(el, "visible"), Radius: ReadRadius(el), Zoom: ReadZoom(el), Immersive: ReadBool(el, "immersive")));
+                Interactive: ReadBool(el, "interactive"), Visible: ReadBool(el, "visible"), Radius: ReadRadius(el), Zoom: ReadZoom(el), Immersive: ReadBool(el, "immersive"), Media: ReadBool(el, "media")));
         }
 
         return new WidgetMessage
@@ -160,6 +161,36 @@ internal static class WebViewWidgetProtocol
     private static double ReadRadius(JsonElement obj)
         => TryNumber(obj, "radius", out var r) ? Math.Clamp(r, 0, MaxRadius) : 0;
 
+    /// <summary>WebView2 permission kinds (microphone, camera) and states (allow, deny) used by the media decision.</summary>
+    public const int PermissionKindMicrophone = 1;
+    public const int PermissionKindCamera = 2;
+    public const int PermissionStateAllow = 1;
+    public const int PermissionStateDeny = 2;
+    public const int PermissionStateDefault = 0;
+
+    /// <summary>Allow only microphone and camera, and only for a view whose Media toggle is on; everything else is denied.</summary>
+    public static int PermissionDecision(bool media, int kind)
+        => media && (kind == PermissionKindMicrophone || kind == PermissionKindCamera) ? PermissionStateAllow : PermissionStateDeny;
+
+    /// <summary>
+    /// scheme://host[:port] of an absolute http(s) url: lowercase scheme, punycode host, IPv6 bracketed, default
+    /// port omitted, no userinfo, path, query or fragment. Null when not an http(s) url with a host; no length cap, since
+    /// redirect targets can be long.
+    /// </summary>
+    public static string? MediaOrigin(string? url)
+    {
+        if (!IsHttpScheme(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return null;
+        var host = uri.IdnHost;
+        if (string.IsNullOrEmpty(host) || host.Length > MaxHostChars) return null;
+        if (uri.HostNameType == UriHostNameType.IPv6)
+        {
+            var pct = host.IndexOf('%');
+            if (pct >= 0) host = host[..pct];
+            host = "[" + host.Trim('[', ']') + "]";
+        }
+        return uri.Scheme + "://" + host + (uri.IsDefaultPort ? "" : ":" + uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
     private static bool ReadBool(JsonElement obj, string name)
         => obj.TryGetProperty(name, out var el) && el.ValueKind == JsonValueKind.True;
 
@@ -189,11 +220,7 @@ internal static class WebViewWidgetProtocol
             && s.Port == p.Port;
     }
 
-    /// <summary>
-    /// Maps a CSS rect to kiosk client pixels with an independent scale per
-    /// axis (native bounds over page viewport), clamped to the bounds. An
-    /// unusable viewport or rect yields an empty rect.
-    /// </summary>
+    /// <summary>Maps a CSS rect to kiosk client pixels per axis, unclamped so a sliding tile keeps its size; empty when wholly outside or unusable.</summary>
     public static WidgetPixelRect MapRect(WidgetRect rect, double viewportW, double viewportH, int boundsW, int boundsH)
     {
         if (!(viewportW > 0) || !(viewportH > 0) || boundsW <= 0 || boundsH <= 0) return default;
@@ -202,12 +229,19 @@ internal static class WebViewWidgetProtocol
 
         var sx = boundsW / viewportW;
         var sy = boundsH / viewportH;
-        var left = Math.Clamp((int)Math.Round(rect.X * sx), 0, boundsW);
-        var top = Math.Clamp((int)Math.Round(rect.Y * sy), 0, boundsH);
-        var right = Math.Clamp((int)Math.Round((rect.X + rect.W) * sx), 0, boundsW);
-        var bottom = Math.Clamp((int)Math.Round((rect.Y + rect.H) * sy), 0, boundsH);
-        return new WidgetPixelRect(left, top, Math.Max(0, right - left), Math.Max(0, bottom - top));
+        // Size is rounded once, apart from position, so a moving tile never changes size by a rounding pixel.
+        var width = Span(rect.W * sx, boundsW);
+        var height = Span(rect.H * sy, boundsH);
+        var left = Edge(rect.X * sx, boundsW);
+        var top = Edge(rect.Y * sy, boundsH);
+        if (width <= 0 || height <= 0 || left + width <= 0 || top + height <= 0 || left >= boundsW || top >= boundsH) return default;
+        return new WidgetPixelRect(left, top, width, height);
     }
+
+    // Caps keep the int casts in range; only a tile several screens wide is affected.
+    private static int Edge(double v, int bound) => (int)Math.Round(Math.Clamp(v, -4.0 * bound, 4.0 * bound));
+
+    private static int Span(double v, int bound) => (int)Math.Round(Math.Min(v, 8.0 * bound));
 
     /// <summary>A kiosk client pixel back to page CSS px, the inverse of <see cref="MapRect"/>'s scale; null without a size.</summary>
     public static (double X, double Y)? UnmapPoint(int x, int y, double viewportW, double viewportH, int boundsW, int boundsH)
@@ -517,7 +551,9 @@ internal enum WidgetActionKind
     Create,
     /// <summary>The configured url changed; navigate the existing view.</summary>
     Navigate,
-    /// <summary>Rect, interactive or visible changed; never touches the page.</summary>
+    /// <summary>Media was revoked with the url unchanged; reload in place so a live capture stream stops.</summary>
+    Reload,
+    /// <summary>Rect, radius, zoom, interactive, immersive, visible or media changed; never touches the page.</summary>
     Layout,
     /// <summary>The page no longer lists the view.</summary>
     Destroy,
@@ -585,14 +621,21 @@ internal sealed class WidgetRegistry
         {
             if (_live.TryGetValue(spec.Id, out var entry))
             {
-                if (!string.Equals(entry.ConfiguredUrl, spec.Url, StringComparison.Ordinal))
+                var urlChanged = !string.Equals(entry.ConfiguredUrl, spec.Url, StringComparison.Ordinal);
+                if (urlChanged)
                 {
                     entry.ConfiguredUrl = spec.Url;
                     actions.Add(new WidgetAction(WidgetActionKind.Navigate, spec.Id, spec));
                 }
-                if (entry.Spec.Rect != spec.Rect || entry.Spec.Radius != spec.Radius || entry.Spec.Zoom != spec.Zoom || entry.Spec.Interactive != spec.Interactive || entry.Spec.Immersive != spec.Immersive || entry.Spec.Visible != spec.Visible)
+                if (entry.Spec.Rect != spec.Rect || entry.Spec.Media != spec.Media || entry.Spec.Radius != spec.Radius || entry.Spec.Zoom != spec.Zoom || entry.Spec.Interactive != spec.Interactive || entry.Spec.Immersive != spec.Immersive || entry.Spec.Visible != spec.Visible)
                 {
                     actions.Add(new WidgetAction(WidgetActionKind.Layout, spec.Id, spec));
+                }
+                // Revoking media with the url unchanged reloads in place so any live capture stream stops.
+                // A url change already navigates, and granting needs no reload.
+                if (entry.Spec.Media && !spec.Media && !urlChanged)
+                {
+                    actions.Add(new WidgetAction(WidgetActionKind.Reload, spec.Id, spec));
                 }
                 entry.Spec = spec;
                 continue;
@@ -811,6 +854,9 @@ internal sealed class WidgetHomeTracker
         _home = null;
     }
 
+    /// <summary>True while a navigation to the configured url is in flight; a reload then would cancel it.</summary>
+    public bool IsPending => _expecting;
+
     /// <summary>The navigation to the configured url failed for real: a later load elsewhere must not become home.</summary>
     public void OnFailed() => _expecting = false;
 
@@ -865,4 +911,34 @@ internal static class CursorCountClamp
 {
     /// <summary>True to call ShowCursor(true), false for ShowCursor(false), null when the count is already zero.</summary>
     public static bool? NextCall(int count) => count < 0 ? true : count > 0 ? false : null;
+}
+
+/// <summary>
+/// Per-view record of which origins had their saved microphone and camera state reset. An origin is reset
+/// until both kinds were accepted, with a bounded number of attempts so a rejecting profile is not hammered.
+/// </summary>
+internal sealed class MediaOriginResets
+{
+    public const int MaxAttempts = 3;
+
+    private readonly HashSet<string> _done = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _attempts = new(StringComparer.Ordinal);
+
+    /// <summary>True while the origin is not done and has attempts left.</summary>
+    public bool ShouldAttempt(string origin) => !_done.Contains(origin) && Attempts(origin) < MaxAttempts;
+
+    public int Attempts(string origin) => _attempts.TryGetValue(origin, out var n) ? n : 0;
+
+    /// <summary>Records one attempt; the origin is done only when every kind was accepted.</summary>
+    public void RecordResult(string origin, bool allOk)
+    {
+        _attempts[origin] = Attempts(origin) + 1;
+        if (allOk) _done.Add(origin);
+    }
+
+    public void Clear()
+    {
+        _done.Clear();
+        _attempts.Clear();
+    }
 }

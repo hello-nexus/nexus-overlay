@@ -66,6 +66,52 @@ internal sealed class NexusApi
         }
     }
 
+    /// <summary>
+    /// One performance-overlay tick, sent synchronously from the overlay's own
+    /// thread so no thread-pool work competes with a game. Null = failed.
+    /// </summary>
+    public PerfFeed? GetPerfFeed()
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "/overlay/perf");
+            if (!string.IsNullOrEmpty(Token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", Token);
+            using var cts = new System.Threading.CancellationTokenSource(PerfFeedTimeout);
+            using var resp = _http.Send(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var stream = resp.Content.ReadAsStream(cts.Token);
+            return JsonSerializer.Deserialize(stream, ApiJson.Default.PerfFeed);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The presents since <paramref name="after"/> for the frame-time graph, from the overlay's own thread like the feed. Null = failed.</summary>
+    public PerfFrames? GetPerfFrames(long after)
+    {
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "/overlay/perf/frames?after=" + after.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (!string.IsNullOrEmpty(Token))
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", Token);
+            using var cts = new System.Threading.CancellationTokenSource(PerfFeedTimeout);
+            using var resp = _http.Send(req, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (!resp.IsSuccessStatusCode) return null;
+            using var stream = resp.Content.ReadAsStream(cts.Token);
+            return JsonSerializer.Deserialize(stream, ApiJson.Default.PerfFrames);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // Bounds how long a stopped overlay thread lingers; stays under PerfOverlayController.StopJoinMs.
+    private static readonly TimeSpan PerfFeedTimeout = TimeSpan.FromMilliseconds(700);
+
     /// <summary>True when the service accepted the monitor map.</summary>
     public async Task<bool> PostMonitorsAsync(List<OverlayMonitorEntry> monitors)
     {
@@ -135,12 +181,100 @@ internal sealed class OverlayState
     public bool Y70CompatibilityRendering { get; set; }
     [JsonPropertyName("y70KeepCursorOff")]
     public bool Y70KeepCursorOff { get; set; }
+    [JsonPropertyName("panelScreenOff")]
+    public bool PanelScreenOff { get; set; }
     [JsonPropertyName("assignments")]
     public List<DisplayAssignment> Assignments { get; set; } = new();
     [JsonPropertyName("streams")]
     public List<StreamAssignment> Streams { get; set; } = new();
     [JsonPropertyName("identify")]
     public IdentifyState? Identify { get; set; }
+    /// <summary>Null from a service that predates the performance overlay.</summary>
+    [JsonPropertyName("perfOverlay")]
+    public PerfOverlayState? PerfOverlay { get; set; }
+}
+
+/// <summary>The perfOverlay block of /overlay/state; names mirror the service DTO.</summary>
+internal sealed class PerfOverlayState
+{
+    public string Mode { get; set; } = "off";
+    public string DisplayId { get; set; } = "";
+    public bool HideFromCapture { get; set; }
+    public string Corner { get; set; } = "top-left";
+    public int OffsetX { get; set; }
+    public int OffsetY { get; set; }
+    public int ScalePercent { get; set; } = 100;
+    public string Layout { get; set; } = "stacked";
+    public string ValueColor { get; set; } = "#FF8A1F";
+    public string LabelColor { get; set; } = "#C9CED8";
+    public bool Outline { get; set; } = true;
+    /// <summary>Backing plate opacity in percent; 0 draws none. The plate color is fixed.</summary>
+    public int PlateOpacity { get; set; }
+    public bool ThresholdColors { get; set; } = true;
+    public string GraphSize { get; set; } = "medium";
+    public List<PerfItemState>? Items { get; set; }
+    /// <summary>The Customize modal is open: items without a reading draw placeholders.</summary>
+    public bool Editing { get; set; }
+}
+
+/// <summary>One shown item: its row id (readings are keyed by it), label, how it is drawn, and its unit, tags and text format.</summary>
+internal sealed class PerfItemState
+{
+    public string Id { get; set; } = "";
+    public string Label { get; set; } = "";
+    /// <summary>The catalog metric id for a metric item (frametime, cpu.cores and system.time draw specially); null for a sensor.</summary>
+    public string? Metric { get; set; }
+    public string Show { get; set; } = "number";
+    public string? Color { get; set; }
+    public string Unit { get; set; } = "";
+    public string SubLabel { get; set; } = "";
+    public string Prefix { get; set; } = "";
+    public string Format { get; set; } = "whole";
+    public string Template { get; set; } = "9999";
+}
+
+/// <summary>GET /overlay/perf: one reading per configured item the service supplies; an absent entry has no reading.</summary>
+internal sealed class PerfFeed
+{
+    public bool Game { get; set; }
+    /// <summary>The focused app presents frames.</summary>
+    public bool Presenting { get; set; }
+    public List<PerfReading> Items { get; set; } = new();
+    /// <summary>Median frame time, for the frame-time graph's scale and stutter rule.</summary>
+    public double? MedianMs { get; set; }
+
+    /// <summary>The reading of <paramref name="id"/>, or null; a scan, so a tick allocates nothing.</summary>
+    public PerfReading? Find(string id)
+    {
+        for (var i = 0; i < Items.Count; i++)
+        {
+            if (string.Equals(Items[i].Id, id, StringComparison.Ordinal)) return Items[i];
+        }
+        return null;
+    }
+}
+
+/// <summary>GET /overlay/perf/frames: presents newer than the cursor, oldest first.</summary>
+internal sealed class PerfFrames
+{
+    /// <summary>The newest present; the next poll sends it back. 0 when nothing is presenting.</summary>
+    public long Cursor { get; set; }
+    /// <summary>Per present: ms before the response.</summary>
+    public float[] Ago { get; set; } = Array.Empty<float>();
+    /// <summary>Per present: its frame time in ms.</summary>
+    public float[] Ms { get; set; } = Array.Empty<float>();
+}
+
+internal sealed class PerfReading
+{
+    public string Id { get; set; } = "";
+    public double? V { get; set; }
+    /// <summary>Capacity for a bar (total MB).</summary>
+    public double? Total { get; set; }
+    /// <summary>"ok" | "warn" | "critical".</summary>
+    public string? Level { get; set; }
+    /// <summary>Per-core load in percent (cpu.cores).</summary>
+    public double[]? Cores { get; set; }
 }
 
 /// <summary>A display identify still showing. A new token restarts it; RemainingMs is what is left.</summary>
@@ -224,6 +358,13 @@ internal sealed class StreamAssignment
     public int BitrateKbps { get; set; } = 8000;
     [JsonPropertyName("codec")]
     public string Codec { get; set; } = "h264";
+    [JsonPropertyName("frameSection")]
+    public string? FrameSection { get; set; }
+    [JsonPropertyName("frameSectionBytes")]
+    public int FrameSectionBytes { get; set; }
+    /// <summary>The glass reports touch, streamed on GET /panel/streams/{sessionId}/touch.</summary>
+    [JsonPropertyName("touch")]
+    public bool Touch { get; set; }
 }
 
 /// <summary>
@@ -250,6 +391,10 @@ internal sealed class ClientMemSample
 [JsonSerializable(typeof(OverlayMonitorsBody))]
 [JsonSerializable(typeof(StreamAssignment))]
 [JsonSerializable(typeof(List<StreamAssignment>))]
+[JsonSerializable(typeof(PerfOverlayState))]
+[JsonSerializable(typeof(PerfItemState))]
+[JsonSerializable(typeof(PerfFeed))]
+[JsonSerializable(typeof(PerfFrames))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 internal partial class ApiJson : JsonSerializerContext
 {

@@ -6,8 +6,8 @@ public class PanelFrostTests
 {
     private static PanelHostMessage Parse(string json, int w = 2560, int h = 1440) => PanelHostMessage.Parse(json, w, h);
 
-    private static string Msg(string level, string rects, double dpr = 1, double radius = 12, string percent = "")
-        => $"{{\"type\":\"nexus.panel.frost\",\"level\":\"{level}\",{percent}\"dpr\":{dpr},\"radius\":{radius},\"rects\":[{rects}]}}";
+    private static string Msg(string level, string rects, double dpr = 1, double radius = 12, string extra = "")
+        => $"{{\"type\":\"nexus.panel.frost\",\"level\":\"{level}\",{extra}\"dpr\":{dpr},\"radius\":{radius},\"rects\":[{rects}]}}";
 
     private const string OneRect = "{\"x\":100,\"y\":50,\"w\":200,\"h\":100}";
 
@@ -31,25 +31,25 @@ public class PanelFrostTests
     [InlineData("\"percent\":250,", 100)]
     [InlineData("\"percent\":33.6,", 34)]
     public void ExplicitPercentOverridesTheLevelDefault(string percent, int expected)
-        => Assert.Equal(expected, Parse(Msg("light", OneRect, percent: percent)).Frost!.Percent);
+        => Assert.Equal(expected, Parse(Msg("light", OneRect, extra: percent)).Frost!.Percent);
 
     [Theory]
     [InlineData("\"percent\":0,")]
     [InlineData("\"percent\":-5,")]
     public void ZeroPercentIsOff(string percent)
-        => Assert.True(Parse(Msg("heavy", OneRect, percent: percent)).Frost!.IsEmpty);
+        => Assert.True(Parse(Msg("heavy", OneRect, extra: percent)).Frost!.IsEmpty);
 
     [Fact]
     public void NoneLevelIsOffEvenWithAPercent()
-        => Assert.True(Parse(Msg("none", OneRect, percent: "\"percent\":60,")).Frost!.IsEmpty);
+        => Assert.True(Parse(Msg("none", OneRect, extra: "\"percent\":60,")).Frost!.IsEmpty);
 
     [Fact]
     public void PercentAloneWorksWithoutALevel()
-        => Assert.Equal(60, Parse(Msg("", OneRect, percent: "\"percent\":60,")).Frost!.Percent);
+        => Assert.Equal(60, Parse(Msg("", OneRect, extra: "\"percent\":60,")).Frost!.Percent);
 
     [Fact]
     public void NonNumericPercentFallsBackToTheLevel()
-        => Assert.Equal(25, Parse(Msg("light", OneRect, percent: "\"percent\":\"x\",")).Frost!.Percent);
+        => Assert.Equal(25, Parse(Msg("light", OneRect, extra: "\"percent\":\"x\",")).Frost!.Percent);
 
     [Theory]
     [InlineData("none")]
@@ -89,12 +89,19 @@ public class PanelFrostTests
     public void RadiusIsClamped(double input, int expected) => Assert.Equal(expected, FrostPolicy.ClampRadius(input));
 
     [Theory]
-    [InlineData(40, 100, 50, 25)]
-    [InlineData(10, 100, 50, 10)]
-    [InlineData(0, 100, 50, 0)]
-    [InlineData(40, 0, 50, 0)]
-    public void PlateRadiusNeverExceedsHalfTheShorterSide(int radius, int w, int h, int expected)
-        => Assert.Equal(expected, FrostPolicy.RadiusFor(radius, w, h));
+    [InlineData(0, 96u, FrostPolicy.CornerSquare)]
+    [InlineData(1, 96u, FrostPolicy.CornerSquare)]
+    [InlineData(4, 96u, FrostPolicy.CornerRoundSmall)]
+    [InlineData(5, 96u, FrostPolicy.CornerRoundSmall)]
+    [InlineData(6, 96u, FrostPolicy.CornerRound)]
+    [InlineData(16, 96u, FrostPolicy.CornerRound)]
+    [InlineData(40, 96u, FrostPolicy.CornerRound)]
+    [InlineData(8, 192u, FrostPolicy.CornerRoundSmall)]
+    [InlineData(16, 192u, FrostPolicy.CornerRound)]
+    [InlineData(3, 192u, FrostPolicy.CornerSquare)]
+    [InlineData(16, 0u, FrostPolicy.CornerRound)]
+    public void CornerIsTheDwmRoundingNearestTheCardRadius(int radiusPx, uint dpi, int expected)
+        => Assert.Equal(expected, FrostPolicy.CornerFor(radiusPx, dpi));
 
     [Theory]
     [InlineData(19045, false)]
@@ -117,6 +124,36 @@ public class PanelFrostTests
         Assert.True((FrostPolicy.TintFor(100) >> 24) < 0xFF);
         Assert.Equal(FrostPolicy.TintFor(100), FrostPolicy.TintFor(500));
         Assert.NotEqual(FrostPolicy.TintFor(50), FrostPolicy.TintFor(51));
+    }
+
+    [Theory]
+    [InlineData("\"theme\":\"light\",", true)]
+    [InlineData("\"theme\":\"dark\",", false)]
+    [InlineData("", false)]
+    [InlineData("\"theme\":\"sepia\",", false)]
+    [InlineData("\"theme\":1,", false)]
+    public void ThemeIsLightOnlyWhenThePageSaysSo(string theme, bool light)
+        => Assert.Equal(light, Parse(Msg("light", OneRect, extra: theme)).Frost!.Light);
+
+    [Fact]
+    public void LightTintIsALightNeutralOnTheSameAlphaCurve()
+    {
+        for (var p = 0; p <= 100; p += 10)
+        {
+            Assert.Equal(FrostPolicy.TintFor(p) >> 24, FrostPolicy.TintFor(p, light: true) >> 24);
+        }
+        Assert.Equal(0x181818u, FrostPolicy.TintFor(30) & 0xFFFFFF);
+        Assert.Equal(0x181818u, FrostPolicy.TintFor(30, light: false) & 0xFFFFFF);
+        Assert.Equal(0xF3F3F3u, FrostPolicy.TintFor(30, light: true) & 0xFFFFFF);
+    }
+
+    [Fact]
+    public void ThemeChangeRetintsWithoutReplacingPlates()
+    {
+        var d = FrostPolicy.Diff(Plan(30, 8, (0, 5), (10, 5)), new FrostPlan(30, 8, Plan(30, 8, (0, 5), (10, 5)).Rects, light: true));
+        Assert.True(d.Retint);
+        Assert.Empty(d.Place);
+        Assert.Equal((0, 0), (d.Create, d.Destroy));
     }
 
     private static FrostPlan Plan(int level, int radius, params (int x, int w)[] cards)

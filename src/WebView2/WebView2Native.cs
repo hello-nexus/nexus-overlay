@@ -91,8 +91,8 @@ internal static unsafe class WebView2Native
     public static readonly Guid IID_ICoreWebView2ExecuteScriptCompletedHandler =
         new("49511172-cc67-4bca-9923-137112f4c4cc");
 
-    public static readonly Guid IID_ICoreWebView2CapturePreviewCompletedHandler =
-        new("697e05e9-3d8f-45fa-96f4-8ffe1ededaf5");
+    public static readonly Guid IID_ICoreWebView2CallDevToolsProtocolMethodCompletedHandler =
+        new("5c4889f0-5ef6-4c5a-952c-d8f1b92d0574");
 
     public static readonly Guid IID_ICoreWebView2NavigationCompletedEventArgs =
         new("30d68b7d-20d9-4752-a9ca-ec8448fbb5c1");
@@ -123,6 +123,12 @@ internal static unsafe class WebView2Native
 
     public static readonly Guid IID_ICoreWebView2_4 =
         new("20d02d59-6df2-42dc-bd06-f98a694b1302");
+
+    public static readonly Guid IID_ICoreWebView2TrySuspendCompletedHandler =
+        new("00f206a7-9d17-4605-91f6-4e8e4de192e3");
+
+    public static readonly Guid IID_ICoreWebView2SetPermissionStateCompletedHandler =
+        new("fc77fb30-9c9e-4076-b8c7-7644a703ca1b");
 
     public static readonly Guid IID_ICoreWebView2DownloadStartingEventHandler =
         new("efedc989-c396-41ca-83f7-07f845a55724");

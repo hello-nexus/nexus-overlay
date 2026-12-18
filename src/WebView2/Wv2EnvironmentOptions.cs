@@ -13,7 +13,12 @@ namespace Nexus.Overlay.WebView2;
 /// additional browser arguments. The stream host passes
 /// --disable-features=CalculateNativeWinOcclusion (Chromium occlusion-throttles
 /// rendering of the off-screen stream host window without it, which starves
-/// WGC); the Y70 kiosk's compatibility rendering passes its own.
+/// WGC) and --disable-direct-composition (with Windows HDR on, video presented
+/// through DirectComposition lands pale and blown out in the 8-bit WGC capture;
+/// composing it into the main surface keeps the captured frame SDR). Chromium's
+/// default frame-rate limit stays on: lifting it made CSS
+/// animations free-run and video backgrounds present far below the stream rate.
+/// The Y70 kiosk's compatibility rendering passes its own.
 ///
 /// Vtable order from WebView2.h (Microsoft.Web.WebView2 1.0.2792.45,
 /// ICoreWebView2EnvironmentOptionsVtbl): slots 3-10 are
@@ -23,13 +28,15 @@ namespace Nexus.Overlay.WebView2;
 /// </summary>
 internal static unsafe class Wv2EnvironmentOptions
 {
-    private const string AdditionalBrowserArguments = "--disable-features=CalculateNativeWinOcclusion";
+    // The background and occlusion flags stop Chromium throttling or pausing the off-screen stream page's renderer and timers.
+    private const string AdditionalBrowserArguments = "--disable-features=CalculateNativeWinOcclusion --disable-direct-composition "
+        + "--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows";
 
     /// <summary>Bench diagnostics hook: NEXUS_STREAM_WV2_ARGS appends extra
     /// browser args (e.g. --remote-debugging-port=9223) to the stream env
     /// without a rebuild. Read once; the browser process consumes the args
     /// only when it first launches for the user-data folder.</summary>
-    private static readonly string EffectiveBrowserArguments = BuildBrowserArguments();
+    internal static readonly string EffectiveBrowserArguments = BuildBrowserArguments();
 
     private static string BuildBrowserArguments()
     {

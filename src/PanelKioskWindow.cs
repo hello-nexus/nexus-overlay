@@ -29,6 +29,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private static readonly UIntPtr TIMER_PAINT_POLL = new(11);
     private static readonly UIntPtr TIMER_NAV_RETRY = new(12);
     private static readonly UIntPtr TIMER_LEASE = new(13);
+    private static readonly UIntPtr TIMER_STYLE_CHECK = new(17);
     private const uint LeaseCheckIntervalMs = 1_000;
     private const int WebErrorOperationCanceled = 14;
     // Watchdog policy shared by both kiosk owners (Program's Y70 branch and
@@ -50,6 +51,29 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     // owner's watchdog recreates.
     private const string PaintProbeScript =
         "(function(){try{return performance.getEntriesByType('paint').length>0}catch(e){return false}})()";
+    // A first paint does not prove the stylesheet applied.
+    private const uint StyleCheckDelayMs = 3_000;
+    private const int StyleLineMaxChars = 2_000;
+    private static readonly string StyleProbeScript =
+        "(function(){try{var N=12,O=location.origin+'/';"
+        + "function pth(u){try{var x=new URL(u);return (x.protocol==='http:'||x.protocol==='https:')?x.pathname:x.protocol}catch(e){return '?'}}"
+        + "var L=[].slice.call(document.querySelectorAll('link[rel=stylesheet]')),a=0,n=0,P=[];"
+        + "L.forEach(function(l){var p=pth(l.href),r=-1;"
+        + "try{r=l.sheet?l.sheet.cssRules.length:-1}catch(e){r=-2}"
+        + "if(p.indexOf('/assets/')===0){a++;if(r>0)n+=r}"
+        + "if(P.length<N)P.push(p+'|sheet='+(l.sheet?1:0)+'|rules='+r)});"
+        + "var R=performance.getEntriesByType('resource');"
+        + "var CA=R.filter(function(e){return /\\.css(\\?|$)/.test(e.name)});"
+        + "var C=CA.slice(0,N).map(function(e){"
+        + "return pth(e.name)+'|xfer='+e.transferSize+'|enc='+e.encodedBodySize+'|dec='+e.decodedBodySize"
+        + "+'|status='+(e.responseStatus===undefined?'na':e.responseStatus)+'|ms='+Math.round(e.duration)});"
+        + "var bad=0,na=false;R.forEach(function(e){if(e.name.indexOf(O)!==0)return;"
+        + "if(e.responseStatus===undefined){na=true;return}"
+        + "if(e.responseStatus===0||e.responseStatus>=400)bad++});"
+        + "var f='';try{f=getComputedStyle(document.body).fontFamily.replace(/\\s+/g,' ')}catch(e){}"
+        + "return 'ready='+document.readyState+' appLinks='+a+' appRules='+n+' sheets='+document.styleSheets.length"
+        + "+' badRes='+(na?'na':bad)+' font='+f+' links='+L.length+'['+P.join(';')+'] css='+CA.length+'['+C.join(';')+']'"
+        + "}catch(e){return 'probe-err '+e.message}})()";
     // COREWEBVIEW2_COLOR passed as a raw uint: the LOW byte is alpha (see
     // DashboardWindow.DefaultBgTransparent). Opaque black covers only the gap
     // between WebView2 attach and first paint; the SPA paints every visible
@@ -68,6 +92,10 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     // this array instead of enumerating _instances.
     private static Native.RECT[] _kioskRects = Array.Empty<Native.RECT>();
     private static int _nextInstanceId;
+    // Explorer raises Shell_SecondaryTrayWnd above a WS_EX_NOACTIVATE topmost
+    // kiosk when the main taskbar is used; re-asserting topmost on foreground
+    // changes covers it again without hiding shell windows.
+    private static IntPtr _foregroundHook;
 
     /// <summary>Snapshot of every open kiosk's monitor rect.</summary>
     internal static Native.RECT[] KioskRects => _kioskRects;
@@ -121,8 +149,8 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// stretches after repeated attempts so a broken WebView2 cannot churn.
     /// </summary>
     public bool Unhealthy(int attempts)
-        => (Failed || !HasConfirmedContent)
-           && AgeMs > (attempts >= RecreateFastAttempts ? ContentDeadlineSlowMs : ContentDeadlineMs);
+        => KioskWatchdogPolicy.Unhealthy(Failed, HasConfirmedContent, _hostVisible, AgeMs,
+            attempts >= RecreateFastAttempts ? ContentDeadlineSlowMs : ContentDeadlineMs);
 
     /// <summary>Milliseconds since construction; the content-watchdog deadline base.</summary>
     public long AgeMs => Environment.TickCount64 - _createdTick;
@@ -148,6 +176,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private IntPtr _navStartingHandler;
     private IntPtr _navCompletedHandler;
     private IntPtr _execScriptHandler;
+    private IntPtr _styleScriptHandler;
     private IntPtr _newWindowHandler;
     private IntPtr _permissionHandler;
     private IntPtr _processFailedHandler;
@@ -155,6 +184,12 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private IntPtr _controller;
     private IntPtr _controller2;
     private IntPtr _coreWebView2;
+    private IntPtr _coreWebView2_19;
+    private IntPtr _coreWebView2_3;
+    private IntPtr _trySuspendHandler;
+    private long _lastSuspendTick;
+    private const long SuspendRetryMs = 60_000;
+    private bool _hostVisible = true;
     private long _navStartingToken;
     private long _navCompletedToken;
     private long _newWindowToken;
@@ -163,7 +198,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private long _webMessageToken;
     private WebViewWidgetHost? _widgets;
     private int _navRetries;
-    private readonly long _createdTick = Environment.TickCount64;
+    private long _createdTick = Environment.TickCount64;
     private PanelMonitorGuard? _monitorGuard;
     private PanelTaskbarGuard? _taskbarGuard;
     private bool _disposed;
@@ -242,6 +277,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             // or non-topmost one would show it. Never on the primary display.
             if (!_isPrimary && (seeThrough || !topmost)) _taskbarGuard = PanelTaskbarGuard.Start(Hwnd);
             if (!topmost) ApplyZOrder();
+            SyncForegroundHook();
             StartWebView2Init();
 
             // When reserveMonitor is on, guard the panel monitor: relocate any
@@ -366,7 +402,59 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             }
         }
         ApplyZOrder();
-        if (changed) Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        if (changed)
+        {
+            SyncForegroundHook();
+            Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        }
+    }
+
+    private bool NeedsForegroundTopmostReassert
+        => !_disposed && Hwnd != IntPtr.Zero && !_isPrimary && !_seeThrough && _input.Topmost;
+
+    private static void SyncForegroundHook()
+    {
+        var needed = false;
+        foreach (var kv in _instances)
+        {
+            if (kv.Value.NeedsForegroundTopmostReassert) { needed = true; break; }
+        }
+        if (needed && _foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = Native.SetWinEventHook(
+                Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, &OnForegroundChanged, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+            if (_foregroundHook != IntPtr.Zero)
+                Log.Info($"panel-kiosk foreground topmost hook installed hook=0x{_foregroundHook:X}");
+            else
+                Log.Warn("panel-kiosk foreground topmost hook install failed");
+        }
+        else if (!needed && _foregroundHook != IntPtr.Zero)
+        {
+            Native.UnhookWinEvent(_foregroundHook);
+            Log.Info($"panel-kiosk foreground topmost hook removed hook=0x{_foregroundHook:X}");
+            _foregroundHook = IntPtr.Zero;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static void OnForegroundChanged(
+        IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
+    {
+        if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+        try
+        {
+            foreach (var kv in _instances)
+            {
+                var kiosk = kv.Value;
+                if (!kiosk.NeedsForegroundTopmostReassert) continue;
+                kiosk.ApplyZOrder();
+            }
+        }
+        catch
+        {
+            // Never let a managed exception unwind into native WinEvent frames under AOT.
+        }
     }
 
     private void ApplyZOrder()
@@ -628,6 +716,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private void PromoteToPrimary()
     {
         _isPrimary = true;
+        SyncForegroundHook();
         SetMonitorGuard(false);
         _taskbarGuard?.Dispose();
         _taskbarGuard = null;
@@ -730,6 +819,12 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                     ProbePaint();
                     return IntPtr.Zero;
                 }
+                if (wParam == (IntPtr)(long)TIMER_STYLE_CHECK.ToUInt64())
+                {
+                    Native.KillTimer(hwnd, TIMER_STYLE_CHECK);
+                    RunStyleCheck();
+                    return IntPtr.Zero;
+                }
                 if (wParam == (IntPtr)(long)TIMER_LEASE.ToUInt64())
                 {
                     CheckLease();
@@ -797,6 +892,65 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         Log.Info($"panel-kiosk CreateCoreWebView2Controller hr=0x{hr:X8}");
     }
 
+    /// <summary>Hidden, the page stops rendering and is suspended, and a low memory target lets the runtime trim the renderer. Safe before the controller exists: the state is applied when it is created.</summary>
+    public void SetHostVisible(bool visible)
+    {
+        if (_hostVisible == visible)
+        {
+            // A Navigate (nav retry) resumes a suspended page; reconciles while hidden put it back, throttled so a refused suspend is not retried every poll.
+            if (!visible && Environment.TickCount64 - _lastSuspendTick >= SuspendRetryMs) SuspendIfHidden();
+            return;
+        }
+        _hostVisible = visible;
+        if (_controller == IntPtr.Zero) return;
+        if (visible)
+        {
+            if (_coreWebView2_3 != IntPtr.Zero) Wv2.Wv2_3_Resume(_coreWebView2_3);
+            ApplyMemoryTarget(true);
+        }
+        Wv2.Ctrl_put_IsVisible(_controller, visible);
+        if (!visible)
+        {
+            ApplyMemoryTarget(false);
+            Native.KillTimer(Hwnd, TIMER_PAINT_POLL);
+            SuspendIfHidden();
+        }
+        // Widget views are separate controllers in child windows; the main controller's visibility does not reach them.
+        _widgets?.SetHostVisible(visible);
+        if (!visible) return;
+        // A long-hidden kiosk must not be judged stale on re-show, and a paint never confirmed while hidden is probed afresh.
+        _createdTick = Environment.TickCount64;
+        StartPaintConfirmationPoll();
+        if (Native.GetForegroundWindow() == Hwnd && !Native.IsChild(Hwnd, Native.GetFocus()))
+            Wv2.Ctrl_MoveFocusProgrammatic(_controller);
+    }
+
+    // Hiding alone stops painting but not script: SDK widget workers keep pushing UI updates and the
+    // hidden page re-renders them, measured on the Y70 at more renderer CPU than when visible.
+    private void SuspendIfHidden()
+    {
+        if (_hostVisible || _disposed || _coreWebView2_3 == IntPtr.Zero || Wv2.Wv2_3_IsSuspended(_coreWebView2_3)) return;
+        if (_trySuspendHandler == IntPtr.Zero)
+            _trySuspendHandler = WebView2Callbacks.CreateTrySuspendCompletedHandler(&OnTrySuspendCompletedStatic);
+        _lastSuspendTick = Environment.TickCount64;
+        var hr = Wv2.Wv2_3_TrySuspend(_coreWebView2_3, _trySuspendHandler);
+        if (WebView2Native.Failed(hr)) Log.Warn($"panel-kiosk TrySuspend refused hr=0x{hr:X8}");
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static int OnTrySuspendCompletedStatic(IntPtr self, int errorCode, int isSuccessful)
+    {
+        Log.Info($"panel-kiosk suspend hr=0x{errorCode:X8} suspended={isSuccessful != 0}");
+        return WebView2Native.S_OK;
+    }
+
+    private void ApplyMemoryTarget(bool normal)
+    {
+        if (_coreWebView2_19 == IntPtr.Zero) return;
+        Wv2.Wv2_19_put_MemoryUsageTargetLevel(_coreWebView2_19,
+            normal ? Wv2.MemoryUsageTargetLevelNormal : Wv2.MemoryUsageTargetLevelLow);
+    }
+
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static int OnControllerCreatedStatic(IntPtr self, int errorCode, IntPtr controller)
     {
@@ -824,13 +978,16 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
         Native.GetClientRect(Hwnd, out var rc);
         Wv2.Ctrl_put_Bounds(_controller, rc);
-        Wv2.Ctrl_put_IsVisible(_controller, true);
+        Wv2.Ctrl_put_IsVisible(_controller, _hostVisible);
 
         if (WebView2Native.Failed(Wv2.Ctrl_get_CoreWebView2(_controller, out _coreWebView2)) || _coreWebView2 == IntPtr.Zero)
         {
             Log.Error("panel-kiosk get_CoreWebView2 failed");
             return;
         }
+        _coreWebView2_19 = Wv2.QueryInterface(_coreWebView2, Wv2.IID_ICoreWebView2_19);
+        _coreWebView2_3 = Wv2.QueryInterface(_coreWebView2, Wv2.IID_ICoreWebView2_3);
+        if (!_hostVisible) ApplyMemoryTarget(false);
 
         if (WebView2Native.Succeeded(Wv2.Wv2_get_Settings(_coreWebView2, out var settings)) && settings != IntPtr.Zero)
         {
@@ -861,6 +1018,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         Wv2.Wv2_add_ProcessFailed(_coreWebView2, _processFailedHandler, out _processFailedToken);
 
         _widgets = new WebViewWidgetHost(Hwnd, _navigationUrl, _compatibilityRendering, PostToPage, SetWidgetEditing);
+        if (!_hostVisible) _widgets.SetHostVisible(false);
         _webMessageHandler = WebView2Callbacks.CreateWebMessageReceivedHandler(&OnWebMessageReceivedStatic);
         Wv2.Wv2_add_WebMessageReceived(_coreWebView2, _webMessageHandler, out _webMessageToken);
 
@@ -913,7 +1071,16 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (ok)
         {
             owner._navRetries = 0;
-            owner.StartPaintConfirmationPoll();
+            if (!owner._hostVisible)
+            {
+                // Script probes would resume a suspended page; re-show starts the paint poll.
+                owner.SuspendIfHidden();
+            }
+            else
+            {
+                owner.StartPaintConfirmationPoll();
+                owner.ScheduleStyleCheck();
+            }
         }
         else if (status != WebErrorOperationCanceled && !owner._disposed && owner.Hwnd != IntPtr.Zero)
         {
@@ -958,7 +1125,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
     private void ProbePaint()
     {
-        if (_disposed || _coreWebView2 == IntPtr.Zero || _execScriptHandler == IntPtr.Zero) return;
+        if (_disposed || _coreWebView2 == IntPtr.Zero || _execScriptHandler == IntPtr.Zero || !_hostVisible) return;
         if (HasConfirmedContent)
         {
             Native.KillTimer(Hwnd, TIMER_PAINT_POLL);
@@ -981,6 +1148,50 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             Native.KillTimer(owner.Hwnd, TIMER_PAINT_POLL);
             Log.Info($"panel-kiosk first paint confirmed {owner.AgeMs} ms after create");
         }
+        return WebView2Native.S_OK;
+    }
+
+    private void ScheduleStyleCheck()
+    {
+        if (_disposed || Hwnd == IntPtr.Zero) return;
+        Native.SetTimer(Hwnd, TIMER_STYLE_CHECK, StyleCheckDelayMs, IntPtr.Zero);
+    }
+
+    private void RunStyleCheck()
+    {
+        if (_disposed || _coreWebView2 == IntPtr.Zero || !_hostVisible) return;
+        if (_styleScriptHandler == IntPtr.Zero)
+        {
+            _styleScriptHandler = WebView2Callbacks.CreateExecuteScriptCompletedHandler(&OnStyleScriptCompletedStatic);
+        }
+        var hr = Wv2.Wv2_ExecuteScript(_coreWebView2, StyleProbeScript, _styleScriptHandler);
+        if (WebView2Native.Failed(hr)) Log.Warn($"panel-kiosk style-check script refused hr=0x{hr:X8}");
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static int OnStyleScriptCompletedStatic(IntPtr self, int errorCode, IntPtr resultJsonPtr)
+    {
+        var owner = FindByStyleScriptHandler(self);
+        if (owner is null || owner._disposed) return WebView2Native.S_OK;
+        try
+        {
+            if (WebView2Native.Failed(errorCode) || resultJsonPtr == IntPtr.Zero)
+            {
+                Log.Warn($"panel-kiosk style-check script failed hr=0x{errorCode:X8}");
+                return WebView2Native.S_OK;
+            }
+            var json = Marshal.PtrToStringUni(resultJsonPtr) ?? "";
+            string line;
+            using (var doc = System.Text.Json.JsonDocument.Parse(json))
+            {
+                line = doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.String
+                    ? doc.RootElement.GetString() ?? ""
+                    : json;
+            }
+            if (line.Length > StyleLineMaxChars) line = line[..StyleLineMaxChars] + "...";
+            Log.Info($"panel-kiosk style-check {owner.AgeMs} ms after create {line}");
+        }
+        catch (Exception ex) { Log.Error($"panel-kiosk style-check: {ex.Message}"); }
         return WebView2Native.S_OK;
     }
 
@@ -1008,6 +1219,9 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         try
         {
             Wv2.PermissionArgs_get_PermissionKind(args, out var kind);
+            // Not saved: non-compat kiosks share the dashboard's profile and origin, so a saved
+            // refusal (MultipleAutomaticDownloads) would block the dashboard's exports.
+            Wv2.PermissionArgs_DoNotSaveInProfile(args);
             Wv2.PermissionArgs_put_State(args, PermissionStateDeny);
             Log.Info($"panel-kiosk permission denied kind={kind}");
         }
@@ -1069,6 +1283,8 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     { foreach (var kv in _instances) if (kv.Value._navCompletedHandler == h) return kv.Value; return null; }
     private static PanelKioskWindow? FindByExecScriptHandler(IntPtr h)
     { foreach (var kv in _instances) if (kv.Value._execScriptHandler == h) return kv.Value; return null; }
+    private static PanelKioskWindow? FindByStyleScriptHandler(IntPtr h)
+    { foreach (var kv in _instances) if (kv.Value._styleScriptHandler == h) return kv.Value; return null; }
     private static PanelKioskWindow? FindByNewWindowHandler(IntPtr h)
     { foreach (var kv in _instances) if (kv.Value._newWindowHandler == h) return kv.Value; return null; }
     private static PanelKioskWindow? FindByProcessFailedHandler(IntPtr h)
@@ -1083,6 +1299,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_disposed) return;
         _disposed = true;
         _instances.TryRemove(_instanceId, out _);
+        SyncForegroundHook();
         SnapshotKioskRects();
         if (_touchGuardHeld)
         {
@@ -1114,6 +1331,9 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 Wv2.Release(_controller);
                 _controller = IntPtr.Zero;
             }
+            if (_coreWebView2_19 != IntPtr.Zero) { Wv2.Release(_coreWebView2_19); _coreWebView2_19 = IntPtr.Zero; }
+            if (_coreWebView2_3 != IntPtr.Zero) { Wv2.Release(_coreWebView2_3); _coreWebView2_3 = IntPtr.Zero; }
+            if (_trySuspendHandler != IntPtr.Zero) { Wv2.Release(_trySuspendHandler); _trySuspendHandler = IntPtr.Zero; }
             if (_coreWebView2 != IntPtr.Zero) { Wv2.Release(_coreWebView2); _coreWebView2 = IntPtr.Zero; }
             if (_controller2 != IntPtr.Zero) { Wv2.Release(_controller2); _controller2 = IntPtr.Zero; }
             if (_env != IntPtr.Zero) { Wv2.Release(_env); _env = IntPtr.Zero; }
@@ -1123,6 +1343,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             if (_navStartingHandler != IntPtr.Zero) { Wv2.Release(_navStartingHandler); _navStartingHandler = IntPtr.Zero; }
             if (_navCompletedHandler != IntPtr.Zero) { Wv2.Release(_navCompletedHandler); _navCompletedHandler = IntPtr.Zero; }
             if (_execScriptHandler != IntPtr.Zero) { Wv2.Release(_execScriptHandler); _execScriptHandler = IntPtr.Zero; }
+            if (_styleScriptHandler != IntPtr.Zero) { Wv2.Release(_styleScriptHandler); _styleScriptHandler = IntPtr.Zero; }
             if (_newWindowHandler != IntPtr.Zero) { Wv2.Release(_newWindowHandler); _newWindowHandler = IntPtr.Zero; }
             if (_permissionHandler != IntPtr.Zero) { Wv2.Release(_permissionHandler); _permissionHandler = IntPtr.Zero; }
             if (_processFailedHandler != IntPtr.Zero) { Wv2.Release(_processFailedHandler); _processFailedHandler = IntPtr.Zero; }

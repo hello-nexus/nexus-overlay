@@ -59,6 +59,24 @@ internal static unsafe class Wv2
         return fn(ctrl, visible ? 1 : 0);
     }
 
+    public static int Ctrl_get_IsVisible(IntPtr ctrl, out bool visible)
+    {
+        int v = 0;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int*, int>)Slot(ctrl, WebView2Vtable.Ctrl_get_IsVisible);
+        var hr = fn(ctrl, &v);
+        visible = v != 0;
+        return hr;
+    }
+
+    public static int Ctrl_get_Bounds(IntPtr ctrl, out Win32.Native.RECT bounds)
+    {
+        Win32.Native.RECT r = default;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, Win32.Native.RECT*, int>)Slot(ctrl, WebView2Vtable.Ctrl_get_Bounds);
+        var hr = fn(ctrl, &r);
+        bounds = r;
+        return hr;
+    }
+
     public static int Ctrl_put_Bounds(IntPtr ctrl, Win32.Native.RECT bounds)
     {
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, Win32.Native.RECT, int>)Slot(ctrl, WebView2Vtable.Ctrl_put_Bounds);
@@ -109,6 +127,30 @@ internal static unsafe class Wv2
         // re-check if SDK version changes.
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, uint, int>)Slot(ctrl2, WebView2Vtable.Ctrl2_put_DefaultBackgroundColor);
         return fn(ctrl2, argb);
+    }
+
+    // ===================== ICoreWebView2_3 =====================
+
+    public static readonly Guid IID_ICoreWebView2_3 =
+        new("a0d6df20-3b92-416d-aa0c-437a9c727857");
+
+    public static int Wv2_3_TrySuspend(IntPtr wv3, IntPtr completedHandler)
+    {
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Slot(wv3, WebView2Vtable.Wv2_3_TrySuspend);
+        return fn(wv3, completedHandler);
+    }
+
+    public static int Wv2_3_Resume(IntPtr wv3)
+    {
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(wv3, WebView2Vtable.Wv2_3_Resume);
+        return fn(wv3);
+    }
+
+    public static bool Wv2_3_IsSuspended(IntPtr wv3)
+    {
+        int value = 0;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int*, int>)Slot(wv3, WebView2Vtable.Wv2_3_get_IsSuspended);
+        return WebView2Native.Succeeded(fn(wv3, &value)) && value != 0;
     }
 
     // ===================== ICoreWebView2_19 =====================
@@ -168,11 +210,12 @@ internal static unsafe class Wv2
         fixed (char* s = script) return fn(wv2, s, completedHandler);
     }
 
-    /// <summary>The stream receives the encoded image; see <see cref="WebView2Vtable.CapturePreviewFormatJpeg"/>.</summary>
-    public static int Wv2_CapturePreview(IntPtr wv2, int imageFormat, IntPtr stream, IntPtr completedHandler)
+    public static int Wv2_CallDevToolsProtocolMethod(IntPtr wv2, string method, string parametersJson, IntPtr completedHandler)
     {
-        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, IntPtr, IntPtr, int>)Slot(wv2, WebView2Vtable.Wv2_CapturePreview);
-        return fn(wv2, imageFormat, stream, completedHandler);
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, char*, char*, IntPtr, int>)Slot(wv2, WebView2Vtable.Wv2_CallDevToolsProtocolMethod);
+        fixed (char* m = method)
+        fixed (char* p = parametersJson)
+            return fn(wv2, m, p, completedHandler);
     }
 
     public static int Wv2_Reload(IntPtr wv2)
@@ -359,6 +402,17 @@ internal static unsafe class Wv2
 
     public static int DownloadArgs_put_Handled(IntPtr args, bool handled) =>
         SettingsPutBool(args, WebView2Vtable.DownloadArgs_put_Handled, handled);
+
+    // ===================== ICoreWebView2_9 =====================
+
+    public static readonly Guid IID_ICoreWebView2_9 =
+        new("4d7b2eab-9fdc-468d-b998-a9260b5ed651");
+
+    public static int Wv2_9_OpenDefaultDownloadDialog(IntPtr wv9)
+    {
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(wv9, WebView2Vtable.Wv2_9_OpenDefaultDownloadDialog);
+        return fn(wv9);
+    }
 
     // ===================== ICoreWebView2Settings =====================
 
@@ -569,9 +623,72 @@ internal static unsafe class Wv2
         return hr;
     }
 
+    /// <summary>
+    /// Sets SavesInProfile=false on the args. Returns false when the runtime
+    /// predates ICoreWebView2PermissionRequestedEventArgs3 or the call fails.
+    /// </summary>
+    public static bool PermissionArgs_TryDisableSavesInProfile(IntPtr args)
+    {
+        var args3 = QueryInterface(args, IID_ICoreWebView2PermissionRequestedEventArgs3);
+        if (args3 == IntPtr.Zero) return false;
+        try
+        {
+            var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)Slot(args3, WebView2Vtable.PermissionArgs3_put_SavesInProfile);
+            return !WebView2Native.Failed(fn(args3, 0));
+        }
+        finally { Release(args3); }
+    }
+
     public static int PermissionArgs_put_State(IntPtr args, int state)
     {
         var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)Slot(args, WebView2Vtable.PermissionArgs_put_State);
         return fn(args, state);
+    }
+
+    public static int PermissionArgs_get_Uri(IntPtr args, out string? uri)
+    {
+        IntPtr p;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Slot(args, WebView2Vtable.PermissionArgs_get_Uri);
+        var hr = fn(args, &p);
+        if (WebView2Native.Failed(hr) || p == IntPtr.Zero) { uri = null; return hr; }
+        uri = Marshal.PtrToStringUni(p);
+        Marshal.FreeCoTaskMem(p);
+        return hr;
+    }
+
+    public static readonly Guid IID_ICoreWebView2PermissionRequestedEventArgs3 =
+        new("e61670bc-3dce-4177-86d2-c629ae3cb6ac");
+
+    /// <summary>Keeps this request's decision out of the profile. No-op on runtimes without Args3.</summary>
+    public static void PermissionArgs_DoNotSaveInProfile(IntPtr args)
+    {
+        var args3 = QueryInterface(args, IID_ICoreWebView2PermissionRequestedEventArgs3);
+        if (args3 == IntPtr.Zero) return;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, int>)Slot(args3, WebView2Vtable.PermissionArgs3_put_SavesInProfile);
+        fn(args3, 0);
+        Release(args3);
+    }
+
+    // ===================== ICoreWebView2_13 / ICoreWebView2Profile4 =====================
+
+    public static readonly Guid IID_ICoreWebView2_13 =
+        new("f75f09a8-667e-4983-88d6-c8773f315e84");
+
+    public static readonly Guid IID_ICoreWebView2Profile4 =
+        new("8f4ae680-192e-4ec8-833a-21cfadaef628");
+
+    public static int Wv2_13_get_Profile(IntPtr wv13, out IntPtr profile)
+    {
+        IntPtr p;
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Slot(wv13, WebView2Vtable.Wv2_13_get_Profile);
+        var hr = fn(wv13, &p);
+        profile = p;
+        return hr;
+    }
+
+    public static int Profile4_SetPermissionState(IntPtr profile4, int kind, string origin, int state, IntPtr handler)
+    {
+        var fn = (delegate* unmanaged[Stdcall]<IntPtr, int, char*, int, IntPtr, int>)Slot(profile4, WebView2Vtable.Profile4_SetPermissionState);
+        fixed (char* o = origin) return fn(profile4, kind, o, state, handler);
     }
 }

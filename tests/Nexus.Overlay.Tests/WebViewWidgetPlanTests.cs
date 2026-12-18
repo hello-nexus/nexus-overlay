@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using Nexus.Overlay;
 using Xunit;
 
@@ -6,10 +7,11 @@ namespace Nexus.Overlay.Tests;
 public class WebViewWidgetPlanTests
 {
     private static string View(string id, string url = "https://example.com/", double x = 10, double y = 20,
-        double w = 100, double h = 50, bool interactive = false, bool visible = true, bool immersive = false)
+        double w = 100, double h = 50, bool interactive = false, bool visible = true, bool immersive = false, string? media = null)
         => $"{{\"id\":\"{id}\",\"url\":\"{url}\",\"rect\":{{\"x\":{x},\"y\":{y},\"w\":{w},\"h\":{h}}},"
            + $"\"interactive\":{(interactive ? "true" : "false")},\"visible\":{(visible ? "true" : "false")}"
-           + (immersive ? ",\"immersive\":true" : "") + "}";
+           + (immersive ? ",\"immersive\":true" : "")
+           + (media is null ? "" : $",\"media\":{media}") + "}";
 
     private static WidgetMessage Sync(long seq, params string[] views)
         => WebViewWidgetProtocol.Parse(
@@ -109,10 +111,38 @@ public class WebViewWidgetPlanTests
     }
 
     [Fact]
-    public void MapRect_ClampsToBounds()
+    public void MapRect_PartlyOutside_KeepsSizeAndPosition()
     {
-        var px = WebViewWidgetProtocol.MapRect(new WidgetRect(-50, 450, 2000, 200), 1000, 500, 1000, 500);
-        Assert.Equal(new WidgetPixelRect(0, 450, 1000, 50), px);
+        var px = WebViewWidgetProtocol.MapRect(new WidgetRect(-150, 300, 400, 300), 1000, 500, 1000, 500);
+        Assert.Equal(new WidgetPixelRect(-150, 300, 400, 300), px);
+    }
+
+    [Theory]
+    [InlineData(-400, 0)]
+    [InlineData(1000, 0)]
+    [InlineData(0, 500)]
+    [InlineData(0, -300)]
+    public void MapRect_WhollyOutside_IsEmpty(double x, double y)
+        => Assert.True(WebViewWidgetProtocol.MapRect(new WidgetRect(x, y, 400, 300), 1000, 500, 1000, 500).IsEmpty);
+
+    [Fact]
+    public void MapRect_HugeRect_StaysInIntRange()
+    {
+        var px = WebViewWidgetProtocol.MapRect(new WidgetRect(-1e12, -1e12, 2e12, 2e12), 1000, 500, 1000, 500);
+        Assert.Equal(new WidgetPixelRect(-4000, -2000, 8000, 4000), px);
+    }
+
+    [Fact]
+    public void MapRect_ScaledFractionalMove_KeepsSize()
+    {
+        var sizes = new HashSet<(int, int)>();
+        for (var x = -300.0; x < 900; x += 0.37)
+        {
+            var px = WebViewWidgetProtocol.MapRect(new WidgetRect(x, 10.25, 333.3, 222.2), 1280, 400, 1920, 480);
+            Assert.False(px.IsEmpty);
+            sizes.Add((px.Width, px.Height));
+        }
+        Assert.Equal((500, 267), Assert.Single(sizes));
     }
 
     [Theory]
@@ -175,6 +205,52 @@ public class WebViewWidgetPlanTests
         Assert.Equal(WidgetActionKind.Layout, a.Kind);
         Assert.True(a.Spec!.Interactive);
     }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("false", false)]
+    [InlineData("true", true)]
+    [InlineData("\"true\"", false)]
+    [InlineData("1", false)]
+    public void Parse_MediaFlag(string? raw, bool expected)
+        => Assert.Equal(expected, Assert.Single(Sync(1, View("a", media: raw)).Views).Media);
+
+    [Fact]
+    public void Registry_MediaGrantIsLayoutOnlyAndRevokeReloads()
+    {
+        var reg = new WidgetRegistry();
+        reg.Apply(Sync(1, View("a")), 0);
+        var grant = Assert.Single(reg.Apply(Sync(2, View("a", media: "true")), 10));
+        Assert.Equal(WidgetActionKind.Layout, grant.Kind);
+        Assert.True(grant.Spec!.Media);
+        Assert.Empty(reg.Apply(Sync(3, View("a", media: "true")), 20));
+        var revoke = reg.Apply(Sync(4, View("a")), 30);
+        Assert.Equal(new[] { WidgetActionKind.Layout, WidgetActionKind.Reload }, revoke.ConvertAll(x => x.Kind));
+        Assert.False(revoke[0].Spec!.Media);
+    }
+
+    [Fact]
+    public void Registry_UrlChangePlusMediaRevoke_NavigatesOnceWithoutReload()
+    {
+        var reg = new WidgetRegistry();
+        reg.Apply(Sync(1, View("a", media: "true")), 0);
+        var kinds = reg.Apply(Sync(2, View("a", url: "https://example.org/")), 10).ConvertAll(x => x.Kind);
+        Assert.Single(kinds.FindAll(k => k == WidgetActionKind.Navigate));
+        Assert.Contains(WidgetActionKind.Layout, kinds);
+        Assert.DoesNotContain(WidgetActionKind.Reload, kinds);
+    }
+
+    [Theory]
+    [InlineData(true, 1, 1)]
+    [InlineData(true, 2, 1)]
+    [InlineData(true, 0, 2)]
+    [InlineData(true, 3, 2)]
+    [InlineData(true, 7, 2)]
+    [InlineData(false, 1, 2)]
+    [InlineData(false, 2, 2)]
+    [InlineData(false, 5, 2)]
+    public void PermissionDecision_GrantsOnlyMicAndCameraWhenMediaOn(bool media, int kind, int expected)
+        => Assert.Equal(expected, WebViewWidgetProtocol.PermissionDecision(media, kind));
 
     [Fact]
     public void Registry_ImmersiveFlagIsParsedAndChangesLayoutOnly()
@@ -756,4 +832,75 @@ public class WebViewWidgetPlanTests
     [InlineData(4, false)]
     public void CursorCountClamp_NextCall_MovesTowardZero(int count, bool? expected)
         => Assert.Equal(expected, CursorCountClamp.NextCall(count));
+
+    [Fact]
+    public void HomeTracker_IsPendingFromExpectUntilCompletedOrFailed()
+    {
+        var h = new WidgetHomeTracker();
+        Assert.False(h.IsPending);
+        h.Expect();
+        Assert.True(h.IsPending);
+        h.OnCompleted("https://example.com/");
+        Assert.False(h.IsPending);
+        h.Expect();
+        h.OnFailed();
+        Assert.False(h.IsPending);
+    }
+
+    [Theory]
+    [InlineData("https://discord.com/channels/@me", "https://discord.com")]
+    [InlineData("https://Discord.com:443/app?x=1#h", "https://discord.com")]
+    [InlineData("http://example.com:80/a", "http://example.com")]
+    [InlineData("http://example.com:8080/a", "http://example.com:8080")]
+    [InlineData("https://example.com:8443/", "https://example.com:8443")]
+    [InlineData("https://User:Pw@Example.COM/a", "https://example.com")]
+    [InlineData("https://b\u00fccher.example/", "https://xn--bcher-kva.example")]
+    [InlineData("https://[2001:db8::1]/a", "https://[2001:db8::1]")]
+    [InlineData("https://[2001:db8::1]:8443/a", "https://[2001:db8::1]:8443")]
+    [InlineData("https://fe80::1%25eth0/", null)] // invalid input: unbracketed IPv6 does not parse
+    [InlineData("https://[fe80::1%25eth0]/a", "https://[fe80::1]")]
+    [InlineData("ftp://example.com/", null)]
+    [InlineData("not a url", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void MediaOrigin_IsSchemeHostPortOnly(string? url, string? expected)
+        => Assert.Equal(expected, WebViewWidgetProtocol.MediaOrigin(url));
+
+    [Fact]
+    public void MediaOrigin_HasNoUrlLengthCap()
+        => Assert.Equal("https://login.example.com", WebViewWidgetProtocol.MediaOrigin("https://login.example.com/oauth?state=" + new string('a', 5000)));
+
+    [Fact]
+    public void MediaOrigin_RejectsHostOverDnsMax()
+    {
+        var longHost = string.Join(".", Enumerable.Repeat(new string('a', 60), 5));
+        Assert.Null(WebViewWidgetProtocol.MediaOrigin($"https://{longHost}/"));
+        Assert.NotNull(WebViewWidgetProtocol.MediaOrigin($"https://{new string('a', 60)}.example/"));
+    }
+
+    [Fact]
+    public void MediaOriginResets_DoneOnlyWhenEveryKindAccepted()
+    {
+        var r = new MediaOriginResets();
+        Assert.True(r.ShouldAttempt("https://a.example"));
+        r.RecordResult("https://a.example", allOk: true);
+        Assert.False(r.ShouldAttempt("https://a.example"));
+        Assert.True(r.ShouldAttempt("https://www.a.example"));
+    }
+
+    [Fact]
+    public void MediaOriginResets_FailureRetriesUpToTheCap()
+    {
+        var r = new MediaOriginResets();
+        for (var i = 0; i < MediaOriginResets.MaxAttempts; i++)
+        {
+            Assert.True(r.ShouldAttempt("https://a.example"));
+            Assert.Equal(i, r.Attempts("https://a.example"));
+            r.RecordResult("https://a.example", allOk: false);
+        }
+        Assert.False(r.ShouldAttempt("https://a.example"));
+        r.Clear();
+        Assert.True(r.ShouldAttempt("https://a.example"));
+        Assert.Equal(0, r.Attempts("https://a.example"));
+    }
 }

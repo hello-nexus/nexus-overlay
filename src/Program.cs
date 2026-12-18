@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Nexus.Overlay.Capture;
+using Nexus.Overlay.PerfOverlay;
 using Nexus.Overlay.Win32;
 
 namespace Nexus.Overlay;
@@ -39,6 +40,7 @@ internal static class Program
     private static MonitorKioskManager? _monitorKiosks;
     private static StreamHostManager? _streamHosts;
     private static readonly IdentifyOverlay Identify = new();
+    private static readonly PerfOverlayController PerfOverlayHost = new();
     private static uint _showDashboardMsg;
     private static uint _showDashboardSettingsMsg;
     private static uint _showPanelKioskMsg;
@@ -161,6 +163,7 @@ internal static class Program
 
         // Cleanup: dispose kiosks, then dashboard, then per-monitor overlays.
         Native.KillTimer(_marshalerHwnd, TIMER_PREFS_POLL);
+        PerfOverlayHost.Stop();
         Native.WTSUnRegisterSessionNotification(_marshalerHwnd);
         _memSampler?.Dispose();
         _memSampler = null;
@@ -284,6 +287,7 @@ internal static class Program
         var url = PanelKioskUrl.For(ServiceOrigin, PanelDisplay.Surface, _pairedToken, seeThrough);
         _panelKiosk = new PanelKioskWindow(target, url, reserve, seeThrough: seeThrough, compatibilityRendering: compat, topmost: topmost);
         var created = _panelKiosk;
+        if (_state?.PanelScreenOff == true) created.SetHostVisible(false);
         // Drop the reference on ANY teardown, including one the OS drives
         // directly (bypassing ClosePanelKiosk), so a dead kiosk never
         // wedges the next reconcile poll against a disposed reference.
@@ -339,11 +343,15 @@ internal static class Program
         {
             return false;
         }
-        if (_streamHosts is { Count: > 0 })
+        if (_streamHosts is { Count: > 0 } or { HasPendingRebuilds: true })
         {
             return false;
         }
         if (Identify.Active)
+        {
+            return false;
+        }
+        if (PerfOverlayHost.Active)
         {
             return false;
         }
@@ -458,6 +466,11 @@ internal static class Program
             if (msg == Native.WM_WTSSESSION_CHANGE)
             {
                 PanelMonitorGuard.OnSessionChange(wParam);
+                if ((int)wParam == Native.WTS_SESSION_UNLOCK && _streamHosts is not null)
+                {
+                    _streamHosts.OnSessionUnlocked();
+                    _ = PollAsync();
+                }
                 return IntPtr.Zero;
             }
             return null;
@@ -611,6 +624,8 @@ internal static class Program
         catch (Exception ex) { Log.Error($"identify: {ex.Message}"); }
         try { _streamHosts?.Reconcile(state.Streams, _pairedToken); }
         catch (Exception ex) { Log.Error($"stream-host reconcile: {ex.Message}"); }
+        try { if (_api is { } api) PerfOverlayHost.Apply(api.GetPerfFeed, api.GetPerfFrames, state.PerfOverlay); }
+        catch (Exception ex) { Log.Error($"perf-overlay: {ex.Message}"); }
         if (IsIdle()) MaybeArmIdleExitTimer();
         else DisarmIdleExitTimer();
     }
@@ -631,6 +646,7 @@ internal static class Program
         kiosk.SetMonitorGuard(state.ReserveMonitor);
         kiosk.SetTopmost(state.PanelAlwaysOnTop);
         kiosk.ReassertTaskbar();
+        kiosk.SetHostVisible(!state.PanelScreenOff);
         if (kiosk.HasConfirmedContent && !kiosk.Failed) _kioskUnconfirmedRecreates = 0;
 
         string? reason = null;
