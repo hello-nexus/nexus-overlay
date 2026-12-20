@@ -143,6 +143,9 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// </summary>
     public Action? PrimaryPromoted;
 
+    /// <summary>Fires after each WM_DISPLAYCHANGE, once the kiosk has promoted or refit.</summary>
+    public Action? DisplayChanged;
+
     /// <summary>
     /// This kiosk is showing nothing usable and only a recreate recovers it:
     /// its renderer died, or it never confirmed a first paint. The deadline
@@ -205,7 +208,8 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
     /// <param name="refitOnDisplayChange">Refit this kiosk to its own display's
     /// fresh bounds directly from WM_DISPLAYCHANGE, ahead of the owner's
-    /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes.</param>
+    /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes
+    /// while it is not on the primary display.</param>
     public PanelKioskWindow(MonitorInfo monitor, string navigationUrl, bool guardMonitor,
         bool refitOnDisplayChange = false, bool seeThrough = false, bool compatibilityRendering = false,
         bool topmost = true, bool clickThrough = false, bool isPrimary = false)
@@ -693,7 +697,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// belongs to, and nearest-monitor would then move the kiosk onto that
     /// neighbour.
     /// </summary>
-    private void RefitToOwnDisplay()
+    private void RefitToOwnDisplay(bool refitWhenSecondary = true)
     {
         if (_disposed || Hwnd == IntPtr.Zero || string.IsNullOrEmpty(_stableDisplayId)) return;
         try
@@ -705,6 +709,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 // Primary-ness comes from the host's own monitor info, so a promotion
                 // takes effect even while the service is unreachable.
                 if (m.Primary && !_isPrimary) PromoteToPrimary();
+                if (!refitWhenSecondary && !_isPrimary) return;
                 if (SameBounds(TargetRect(m), _placed) && SameBounds(m.Bounds, _monitor.Bounds)) return;
                 Refit(m);
                 return;
@@ -746,13 +751,16 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 // that path is gated behind two service HTTP round-trips, and
                 // until it lands the window still spans its pre-rotation rect,
                 // leaving the uncovered part of the panel showing the desktop.
-                if (_refitOnDisplayChange) RefitToOwnDisplay();
+                // The Y70 kiosk promotes and refits here too: its owner's poll needs the service.
+                RefitToOwnDisplay(refitWhenSecondary: _refitOnDisplayChange);
                 if (_touchGuardHeld) TouchCursorGuard.OnDisplayChange();
+                try { DisplayChanged?.Invoke(); }
+                catch (Exception ex) { Log.Error($"panel-kiosk display-change callback: {ex.Message}"); }
                 return null;
 
             case Native.WM_SETTINGCHANGE:
                 // Taskbar move, resize or auto-hide changes the work area the primary kiosk fills.
-                if (_refitOnDisplayChange && _isPrimary && (long)wParam == Native.SPI_SETWORKAREA) RefitToOwnDisplay();
+                if (_isPrimary && (long)wParam == Native.SPI_SETWORKAREA) RefitToOwnDisplay();
                 return null;
 
             case Native.WM_SIZE:
