@@ -592,9 +592,8 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         _placed = b;
         Native.SetWindowPos(Hwnd, IntPtr.Zero, b.Left, b.Top, b.Width, b.Height,
             Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
-        // The guard resolved its HMONITOR and bounds from the window's old
-        // rect at Start; both are stale after the move. Restart it against
-        // the new rect (SetWindowPos above already placed the window there).
+        // The guard holds the panel bounds from Start, stale after the move;
+        // restart it against the new ones.
         if (_monitorGuard is not null)
         {
             _monitorGuard.Dispose();
