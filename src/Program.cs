@@ -675,6 +675,7 @@ internal static class Program
                 && !(target.Bounds.Left == b.Left && target.Bounds.Top == b.Top
                      && target.Bounds.Right == b.Right && target.Bounds.Bottom == b.Bottom))
                 reason = $"monitor bounds changed -> {target.Bounds.Width}x{target.Bounds.Height}";
+            if (reason is null && target is not null) kiosk.SyncDisplayId(target);
         }
         if (reason is null) return;
         Log.Info($"panel kiosk {reason}; recreating");

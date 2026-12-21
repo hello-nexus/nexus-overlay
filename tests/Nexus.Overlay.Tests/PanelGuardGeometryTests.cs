@@ -70,53 +70,81 @@ public class PanelGuardGeometryTests
         Assert.Equal(940 - 300, top);
     }
 
-    // The Y70 above and to the right of two 4K monitors.
-    private static readonly KioskBounds.Box Left = new(0, 0, 3840, 2160);
-    private static readonly KioskBounds.Box Right = new(3840, 0, 7680, 2160);
-    private static readonly KioskBounds.Box Panel = new(7680, -1568, 8362, 992);
+    // The Y70 above and to the right of two identical 4K monitors.
+    private static readonly KioskBounds.Box PanelRect = new(7680, -1568, 8362, 992);
+    private const string PanelId = "RTK409A-5-abc-0-UID4353";
+    private static readonly PanelGuardGeometry.GuardedPanel Panel = new(PanelRect, PanelId);
+    private static readonly PanelGuardGeometry.LiveMonitor LivePanel = new(PanelRect, PanelId, false);
+    private static readonly PanelGuardGeometry.LiveMonitor Left = new(new(0, 0, 3840, 2160), "GSM5CE2-5-abc-0-UID4354", true);
+    private static readonly PanelGuardGeometry.LiveMonitor Right = new(new(3840, 0, 7680, 2160), "GSM5CE2-5-abc-0-UID4355", false);
+
+    private static int Target(KioskBounds.Box? window, PanelGuardGeometry.LiveMonitor[] live, params PanelGuardGeometry.GuardedPanel[] others)
+        => PanelGuardGeometry.EvictionTarget(window, Panel, live, [Panel, .. others]);
 
     [Fact]
-    public void IsOnPanel_SameBoundsAfterReenumeration_Matches()
+    public void EvictionTarget_SamePanelReenumerated_StillEvicts()
     {
-        // A new HMONITOR carries no identity here: equal bounds are the panel.
-        var reenumerated = new KioskBounds.Box(7680, -1568, 8362, 992);
-        Assert.True(PanelGuardGeometry.IsOnPanel(reenumerated, Panel));
+        // The Y70 log: same bounds and id, new enumeration order.
+        Assert.Equal(0, Target(PanelRect, [Left, Right, LivePanel]));
+        Assert.Equal(1, Target(PanelRect, [LivePanel, Left, Right]));
+    }
+
+    [Fact]
+    public void EvictionTarget_OtherMonitorOnThePanelsOldRect_MovesNothing()
+        => Assert.Equal(-1, Target(PanelRect, [Left, Right with { Bounds = PanelRect }]));
+
+    [Fact]
+    public void EvictionTarget_PanelAbsent_MovesNothing()
+    {
+        Assert.Equal(-1, Target(PanelRect, [Left, Right]));
+        Assert.Equal(-1, Target(Right.Bounds, [Left, Right]));
+    }
+
+    [Fact]
+    public void EvictionTarget_PanelAtNewBounds_MovesNothingUntilTheGuardIsRestarted()
+    {
+        var moved = LivePanel with { Bounds = new(-682, 0, 0, 2560) };
+        Assert.Equal(-1, Target(moved.Bounds, [Left, moved]));
+        Assert.Equal(-1, Target(PanelRect, [Left, moved, Right with { Bounds = PanelRect }]));
     }
 
     [Theory]
-    [InlineData(3840, 0, 7680, 2160)]     // another monitor
-    [InlineData(0, 0, 2560, 682)]         // the panel alone, rotated and moved to the origin
-    [InlineData(7680, -1568, 8362, 991)]  // one edge off
-    public void IsOnPanel_DifferentBounds_DoesNotMatch(int l, int t, int r, int b)
-        => Assert.False(PanelGuardGeometry.IsOnPanel(new KioskBounds.Box(l, t, r, b), Panel));
-
-    [Fact]
-    public void IsOnPanel_NoMonitor_DoesNotMatch()
+    [InlineData("")]
+    [InlineData(@"\\.\DISPLAY3")]
+    [InlineData("display3")]
+    [InlineData("display-unknown")]
+    public void EvictionTarget_NoHardwareId_MovesNothing(string id)
     {
-        Assert.False(PanelGuardGeometry.IsOnPanel(null, Panel));
-        Assert.False(PanelGuardGeometry.IsOnPanel(null, default));
+        // Even when both sides agree: DISPLAY3 can be another monitor by now.
+        var live = new[] { Left, LivePanel with { Id = id } };
+        Assert.Equal(-1, PanelGuardGeometry.EvictionTarget(PanelRect, new(PanelRect, id), live, []));
+        Assert.Equal(-1, Target(PanelRect, live));
     }
 
     [Fact]
-    public void FallbackIndex_PrefersPrimaryOverEarlierMonitor()
-        => Assert.Equal(2, PanelGuardGeometry.FallbackIndex([(Panel, false), (Right, false), (Left, true)], [Panel]));
+    public void EvictionTarget_WindowWithoutMonitor_MovesNothing()
+        => Assert.Equal(-1, Target(null, [Left, LivePanel]));
 
     [Fact]
-    public void FallbackIndex_PrimaryGuarded_TakesFirstUnguarded()
-        => Assert.Equal(2, PanelGuardGeometry.FallbackIndex([(Left, true), (Panel, false), (Right, false)], [Panel, Left]));
+    public void EvictionTarget_WindowOnAnotherMonitor_MovesNothing()
+        => Assert.Equal(-1, Target(Right.Bounds, [Left, Right, LivePanel]));
 
     [Fact]
-    public void FallbackIndex_EveryMonitorGuarded_None()
-        => Assert.Equal(-1, PanelGuardGeometry.FallbackIndex([(Panel, true), (Right, false)], [Panel, Right]));
+    public void EvictionTarget_PrimaryGuarded_TakesFirstUnguarded()
+        => Assert.Equal(1, Target(PanelRect, [Left, Right, LivePanel], new PanelGuardGeometry.GuardedPanel(Left.Bounds, Left.Id)));
 
     [Fact]
-    public void FallbackIndex_NoMonitors_None()
-        => Assert.Equal(-1, PanelGuardGeometry.FallbackIndex([], [Panel]));
-
-    [Fact]
-    public void FallbackIndex_DisplayAppearsLater_BecomesTheFallback()
+    public void EvictionTarget_EveryMonitorGuarded_NoneUntilADisplayAppears()
     {
-        Assert.Equal(-1, PanelGuardGeometry.FallbackIndex([(Panel, true)], [Panel]));
-        Assert.Equal(1, PanelGuardGeometry.FallbackIndex([(Panel, false), (Left, true)], [Panel]));
+        Assert.Equal(-1, Target(PanelRect, [LivePanel]));
+        Assert.Equal(1, Target(PanelRect, [LivePanel, Left]));
     }
+
+    [Fact]
+    public void EvictionTarget_MonitorOnAnAbsentPanelsRect_IsAValidTarget()
+        => Assert.Equal(0, Target(PanelRect, [Left, LivePanel], new PanelGuardGeometry.GuardedPanel(Left.Bounds, "DEL41B7-5-abc-0-UID1")));
+
+    [Fact]
+    public void EvictionTarget_GuardedMonitorWithUnreadableId_IsNotATarget()
+        => Assert.Equal(-1, Target(PanelRect, [Left with { Id = "" }, LivePanel], new PanelGuardGeometry.GuardedPanel(Left.Bounds, Left.Id)));
 }

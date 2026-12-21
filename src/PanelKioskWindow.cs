@@ -164,7 +164,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private readonly bool _refitOnDisplayChange;
     // EDID-stable id of the display this kiosk hosts; the key WM_DISPLAYCHANGE
     // re-resolves the monitor by. Same value MonitorKioskManager keys on.
-    private readonly string _stableDisplayId;
+    private string _stableDisplayId;
     private IntPtr _env;
     private IntPtr _envOptions;
     private IntPtr _envCreatedHandler;
@@ -566,13 +566,28 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_isPrimary) enabled = false;
         if (enabled)
         {
-            _monitorGuard ??= PanelMonitorGuard.Start(Hwnd, _monitor);
+            _monitorGuard ??= PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
         }
         else if (_monitorGuard is not null)
         {
             _monitorGuard.Dispose();
             _monitorGuard = null;
         }
+    }
+
+    /// <summary>
+    /// Adopt the display id the panel has now. Replugging the Y70 into another
+    /// port changes the id but not the bounds, and a guard holding the old id
+    /// would never move anything again.
+    /// </summary>
+    public void SyncDisplayId(MonitorInfo monitor)
+    {
+        var id = DisplayIdentity.ResolveStableId(monitor.DeviceName);
+        if (id == _stableDisplayId || !DisplayIdentity.IsHardwareId(id)) return;
+        _stableDisplayId = id;
+        if (_monitorGuard is null) return;
+        _monitorGuard.Dispose();
+        _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
     }
 
     /// <summary>
@@ -597,7 +612,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_monitorGuard is not null)
         {
             _monitorGuard.Dispose();
-            _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor);
+            _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
         }
         _taskbarGuard?.Retarget(Hwnd);
         _frost?.Reposition(b.Left, b.Top);
