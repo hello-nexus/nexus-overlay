@@ -45,7 +45,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private readonly IntPtr _kioskHwnd;
     // Bounds, not the HMONITOR: Windows issues a new handle when displays sleep
     // or re-enumerate, and a stored one then silently matches nothing.
-    private readonly KioskBounds.Box _panelBounds;
+    // The id confirms that the monitor at those bounds is still the panel.
+    private readonly PanelGuardGeometry.GuardedPanel _panel;
     private readonly uint _ownProcessId;
     private IntPtr _hookSystem;
     private IntPtr _hookObject;
@@ -63,31 +64,34 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         "#32768" /* menus */, "tooltips_class32", "ComboLBox",
     };
 
-    private PanelMonitorGuard(IntPtr kioskHwnd, KioskBounds.Box panelBounds)
+    private PanelMonitorGuard(IntPtr kioskHwnd, PanelGuardGeometry.GuardedPanel panel)
     {
         _guardId = Interlocked.Increment(ref _nextGuardId);
         _kioskHwnd = kioskHwnd;
-        _panelBounds = panelBounds;
+        _panel = panel;
         _ownProcessId = (uint)Environment.ProcessId;
     }
 
     /// <summary>
     /// Begin guarding the monitor the kiosk window sits on. With no unguarded
-    /// display to evict onto, windows stay put until one appears.
+    /// display to evict onto, windows stay put until one appears. Without a
+    /// hardware id for the panel, nothing is ever moved.
     /// </summary>
-    public static PanelMonitorGuard Start(IntPtr kioskHwnd, MonitorInfo panel)
+    public static PanelMonitorGuard Start(IntPtr kioskHwnd, MonitorInfo panel, string stableDisplayId)
     {
-        var guard = new PanelMonitorGuard(kioskHwnd, ToBox(panel.Bounds));
+        var guard = new PanelMonitorGuard(kioskHwnd, new(ToBox(panel.Bounds), stableDisplayId));
         _active[guard._guardId] = guard;
         guard.InstallHooks();
         Sweep(Trigger.Start);
 
         var b = panel.Bounds;
         var at = $"panel={b.Left},{b.Top} {b.Width}x{b.Height}";
-        if (FindFallback() is { } f)
+        if (!DisplayIdentity.IsHardwareId(stableDisplayId))
+            Log.Warn($"panel-guard started {at}; the panel has no hardware id, windows are left in place");
+        else if (guard.FindTarget(guard._panel.Bounds) is { } f)
             Log.Info($"panel-guard started {at} fallbackWork={f.Left},{f.Top} {f.Width}x{f.Height}");
         else
-            Log.Warn($"panel-guard started {at}; no unguarded display to evict onto yet");
+            Log.Warn($"panel-guard started {at}; no eviction target yet");
         return guard;
     }
 
@@ -123,8 +127,10 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     }
 
     /// <summary>Re-sweeps after a display change. Call once the kiosks are
-    /// reconciled with the new layout, so every guard holds its panel's current
-    /// bounds. While locked this does nothing; the unlock sweep covers it.</summary>
+    /// reconciled with the new layout, so the guard of a connected panel holds
+    /// its current bounds. An absent panel's guard can still hold the old ones;
+    /// the identity check stops it. While locked this does nothing; the unlock
+    /// sweep covers it.</summary>
     public static void OnDisplaysReconciled()
     {
         if (!_sessionLocked) SweepAndLog(Trigger.DisplayChange);
@@ -161,17 +167,18 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         }
     }
 
-    // Resolved per relocation: the work area, the primary and the set of
-    // guarded monitors can all change while a guard is live.
-    private static Native.RECT? FindFallback()
+    // Resolved per relocation: the layout, the work area, the primary and the
+    // set of guarded monitors can all change while a guard is live.
+    private Native.RECT? FindTarget(KioskBounds.Box? windowMonitor)
     {
         var monitors = Monitors.Enumerate();
-        var candidates = new List<(KioskBounds.Box Bounds, bool Primary)>(monitors.Count);
-        foreach (var m in monitors) candidates.Add((ToBox(m.Bounds), m.Primary));
-        var guarded = new List<KioskBounds.Box>();
+        var live = new List<PanelGuardGeometry.LiveMonitor>(monitors.Count);
+        foreach (var m in monitors)
+            live.Add(new(ToBox(m.Bounds), DisplayIdentity.ResolveStableId(m.DeviceName), m.Primary));
+        var guarded = new List<PanelGuardGeometry.GuardedPanel>();
         foreach (var kv in _active)
-            if (!kv.Value._disposed) guarded.Add(kv.Value._panelBounds);
-        var i = PanelGuardGeometry.FallbackIndex(candidates, guarded);
+            if (!kv.Value._disposed) guarded.Add(kv.Value._panel);
+        var i = PanelGuardGeometry.EvictionTarget(windowMonitor, _panel, live, guarded);
         return i < 0 ? null : monitors[i].WorkArea;
     }
 
@@ -270,9 +277,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // the OS about which monitor "owns" it. Checked before ShouldEvict:
         // that predicate ends in a process-image query only windows resting
         // on the panel should pay.
-        if (!PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(root), _panelBounds)) return false;
+        var windowMonitor = MonitorBoundsOf(root);
+        if (!PanelGuardGeometry.IsOnPanel(windowMonitor, _panel.Bounds)) return false;
         if (!ShouldEvict(root)) return false;
-        if (FindFallback() is not { } work) return false;
+        // Last: this enumerates every display.
+        if (FindTarget(windowMonitor) is not { } work) return false;
         Relocate(root, work, trigger);
         return true;
     }

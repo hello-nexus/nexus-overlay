@@ -688,6 +688,7 @@ internal static class Program
                 reason = $"primary changed -> {target.Primary}";
             else if (target is not null && !SameRect(kiosk.PlacedBounds, kiosk.TargetRect(target)))
                 kiosk.Refit(target);
+            if (reason is null && target is not null) kiosk.SyncDisplayId(target);
         }
         if (reason is null) return;
         Log.Info($"panel kiosk {reason}; recreating");
