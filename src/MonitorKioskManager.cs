@@ -143,7 +143,8 @@ internal sealed class MonitorKioskManager
                 _kiosks[entry.DisplayId] = new KioskEntry
                 {
                     Window = new PanelKioskWindow(monitor, url, traits.Reserve, refitOnDisplayChange: true, seeThrough: seeThrough,
-                        topmost: traits.Topmost, clickThrough: traits.ClickThrough, isPrimary: traits.IsPrimary),
+                        topmost: traits.Topmost, clickThrough: traits.ClickThrough, isPrimary: traits.IsPrimary,
+                        stableDisplayId: entry.DisplayId),
                     PanelDeviceId = entry.PanelDeviceId,
                     Traits = traits,
                 };

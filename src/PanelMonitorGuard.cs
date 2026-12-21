@@ -171,6 +171,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     // set of guarded monitors can all change while a guard is live.
     private Native.RECT? FindTarget(KioskBounds.Box? windowMonitor)
     {
+        if (!DisplayIdentity.IsHardwareId(_panel.Id)) return null;
         var monitors = Monitors.Enumerate();
         var live = new List<PanelGuardGeometry.LiveMonitor>(monitors.Count);
         foreach (var m in monitors)
