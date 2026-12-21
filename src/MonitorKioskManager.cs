@@ -79,7 +79,7 @@ internal sealed class MonitorKioskManager
 
         // Arrangement/resolution changes don't alter the attached-id set, so
         // the plan alone would no-op while the kiosk window no longer covers
-        // its monitor (and the guard holds a stale HMONITOR). Refit in place
+        // its monitor (and the guard holds stale bounds). Refit in place
         // and keep the kiosk: a close+respawn shows the desktop from the
         // destroy until the replacement WebView2's first paint, which the user
         // sees on a display that rotates live (Xeneon Edge). The kiosk's own

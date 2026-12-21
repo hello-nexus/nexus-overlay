@@ -467,6 +467,7 @@ internal static class Program
                 // kiosk on an unplugged monitor closes (and a replugged
                 // assigned monitor respawns) without waiting for the poll.
                 Identify.OnDisplayChange();
+                _guardSweepPending = true;
                 _ = PollAsync();
                 _ = PostMonitorsAsync();
                 return IntPtr.Zero;
@@ -620,6 +621,10 @@ internal static class Program
         catch (Exception ex) { Log.Error($"post monitors: {ex.Message}"); }
     }
 
+    // Set by WM_DISPLAYCHANGE, consumed after the kiosks are reconciled. Sweeping
+    // from the message itself could use a guard's pre-change bounds.
+    private static bool _guardSweepPending;
+
     private static void Apply(OverlayState state)
     {
         _state = state;
@@ -627,6 +632,11 @@ internal static class Program
         catch (Exception ex) { Log.Error($"panel kiosk reconcile: {ex.Message}"); }
         try { _monitorKiosks?.Reconcile(state.Assignments, _pairedToken); }
         catch (Exception ex) { Log.Error($"monitor-kiosk reconcile: {ex.Message}"); }
+        if (_guardSweepPending)
+        {
+            _guardSweepPending = false;
+            PanelMonitorGuard.OnDisplaysReconciled();
+        }
         SyncKeepCursorOff();
         try { Identify.Apply(state.Identify); }
         catch (Exception ex) { Log.Error($"identify: {ex.Message}"); }

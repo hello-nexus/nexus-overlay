@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Nexus.Overlay.Win32;
@@ -42,11 +43,10 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private static bool _sessionLocked;
 
     private readonly IntPtr _kioskHwnd;
-    private readonly IntPtr _panelMonitor;       // HMONITOR of the panel display
-    private readonly Native.RECT _panelBounds;   // for excluding this monitor as another guard's fallback
+    // Bounds, not the HMONITOR: Windows issues a new handle when displays sleep
+    // or re-enumerate, and a stored one then silently matches nothing.
+    private readonly KioskBounds.Box _panelBounds;
     private readonly uint _ownProcessId;
-    private readonly bool _hasFallback;
-    private readonly Native.RECT _fallbackWork;  // work area to relocate windows into
     private IntPtr _hookSystem;
     private IntPtr _hookObject;
     private bool _disposed;
@@ -63,51 +63,31 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         "#32768" /* menus */, "tooltips_class32", "ComboLBox",
     };
 
-    private PanelMonitorGuard(IntPtr kioskHwnd, IntPtr panelMonitor, Native.RECT panelBounds, Native.RECT fallbackWork, bool hasFallback)
+    private PanelMonitorGuard(IntPtr kioskHwnd, KioskBounds.Box panelBounds)
     {
         _guardId = Interlocked.Increment(ref _nextGuardId);
         _kioskHwnd = kioskHwnd;
-        _panelMonitor = panelMonitor;
         _panelBounds = panelBounds;
-        _fallbackWork = fallbackWork;
-        _hasFallback = hasFallback;
         _ownProcessId = (uint)Environment.ProcessId;
     }
 
     /// <summary>
-    /// Begin guarding the monitor the kiosk window sits on. Picks a relocation
-    /// target (the OS primary, else the first other monitor). If the panel is
-    /// the only display there is nowhere to send evicted windows, so the guard
-    /// installs nothing and no-ops.
+    /// Begin guarding the monitor the kiosk window sits on. With no unguarded
+    /// display to evict onto, windows stay put until one appears.
     /// </summary>
     public static PanelMonitorGuard Start(IntPtr kioskHwnd, MonitorInfo panel)
     {
-        var panelMon = Native.MonitorFromWindow(kioskHwnd, Native.MONITOR_DEFAULTTONEAREST);
-
-        // Never relocate onto a monitor another guard already owns - that
-        // would shove windows under a topmost kiosk (and the guards would
-        // bounce them between each other).
-        var monitors = Monitors.Enumerate();
-        MonitorInfo? fallback = null;
-        foreach (var m in monitors)
-            if (m.Index != panel.Index && m.Primary && !IsGuardedBounds(m.Bounds)) { fallback = m; break; }
-        if (fallback is null)
-            foreach (var m in monitors)
-                if (m.Index != panel.Index && !IsGuardedBounds(m.Bounds)) { fallback = m; break; }
-
-        var guard = new PanelMonitorGuard(
-            kioskHwnd, panelMon, panel.Bounds, fallback?.WorkArea ?? default, fallback is not null);
+        var guard = new PanelMonitorGuard(kioskHwnd, ToBox(panel.Bounds));
         _active[guard._guardId] = guard;
-
-        if (!guard._hasFallback)
-        {
-            Log.Warn($"panel-guard: no unguarded display to evict onto (panel index={panel.Index}); guard idle");
-            return guard;
-        }
-
         guard.InstallHooks();
-        SweepAll();
-        Log.Info($"panel-guard started panelMon=0x{panelMon:X} fallbackWork={guard._fallbackWork.Left},{guard._fallbackWork.Top} {guard._fallbackWork.Width}x{guard._fallbackWork.Height}");
+        Sweep(Trigger.Start);
+
+        var b = panel.Bounds;
+        var at = $"panel={b.Left},{b.Top} {b.Width}x{b.Height}";
+        if (FindFallback() is { } f)
+            Log.Info($"panel-guard started {at} fallbackWork={f.Left},{f.Top} {f.Width}x{f.Height}");
+        else
+            Log.Warn($"panel-guard started {at}; no unguarded display to evict onto yet");
         return guard;
     }
 
@@ -137,13 +117,24 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             case Native.WTS_SESSION_UNLOCK:
                 _sessionLocked = false;
                 Log.Info("panel-guard: session unlocked; evictions resumed");
-                if (!_active.IsEmpty)
-                {
-                    try { SweepAll(); }
-                    catch (Exception ex) { Log.Error($"panel-guard unlock sweep: {ex.Message}"); }
-                }
+                SweepAndLog(Trigger.Unlock);
                 break;
         }
+    }
+
+    /// <summary>Re-sweeps after a display change. Call once the kiosks are
+    /// reconciled with the new layout, so every guard holds its panel's current
+    /// bounds. While locked this does nothing; the unlock sweep covers it.</summary>
+    public static void OnDisplaysReconciled()
+    {
+        if (!_sessionLocked) SweepAndLog(Trigger.DisplayChange);
+    }
+
+    private static void SweepAndLog(Trigger trigger)
+    {
+        if (_active.IsEmpty) return;
+        try { Log.Info($"panel-guard sweep trigger={trigger} relocated={Sweep(trigger)}"); }
+        catch (Exception ex) { Log.Error($"panel-guard sweep trigger={trigger}: {ex.Message}"); }
     }
 
     private static bool QuerySessionLocked()
@@ -170,17 +161,27 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         }
     }
 
-    private static bool IsGuardedBounds(Native.RECT bounds)
+    // Resolved per relocation: the work area, the primary and the set of
+    // guarded monitors can all change while a guard is live.
+    private static Native.RECT? FindFallback()
     {
+        var monitors = Monitors.Enumerate();
+        var candidates = new List<(KioskBounds.Box Bounds, bool Primary)>(monitors.Count);
+        foreach (var m in monitors) candidates.Add((ToBox(m.Bounds), m.Primary));
+        var guarded = new List<KioskBounds.Box>();
         foreach (var kv in _active)
-        {
-            var g = kv.Value;
-            if (g._disposed) continue;
-            var p = g._panelBounds;
-            if (p.Left == bounds.Left && p.Top == bounds.Top && p.Right == bounds.Right && p.Bottom == bounds.Bottom)
-                return true;
-        }
-        return false;
+            if (!kv.Value._disposed) guarded.Add(kv.Value._panelBounds);
+        var i = PanelGuardGeometry.FallbackIndex(candidates, guarded);
+        return i < 0 ? null : monitors[i].WorkArea;
+    }
+
+    private static KioskBounds.Box ToBox(Native.RECT r) => new(r.Left, r.Top, r.Right, r.Bottom);
+
+    private static KioskBounds.Box? MonitorBoundsOf(IntPtr hwnd)
+    {
+        var info = new Native.MonitorInfoNative { cbSize = Marshal.SizeOf<Native.MonitorInfoNative>() };
+        var monitor = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
+        return Native.GetMonitorInfoW(monitor, ref info) ? ToBox(info.rcMonitor) : null;
     }
 
     private void InstallHooks()
@@ -207,55 +208,73 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (idObject != Native.OBJID_WINDOW || idChild != Native.CHILDID_SELF) return;
         // Act only on "window came to rest" events; ignore the other IDs in
         // the hooked SYSTEM band (move/size-start, menu, capture, …).
-        if (ev != Native.EVENT_SYSTEM_FOREGROUND
-            && ev != Native.EVENT_SYSTEM_MOVESIZEEND
-            && ev != Native.EVENT_OBJECT_SHOW) return;
+        Trigger trigger;
+        switch (ev)
+        {
+            case Native.EVENT_SYSTEM_FOREGROUND: trigger = Trigger.Foreground; break;
+            case Native.EVENT_SYSTEM_MOVESIZEEND: trigger = Trigger.MoveEnd; break;
+            case Native.EVENT_OBJECT_SHOW: trigger = Trigger.Show; break;
+            default: return;
+        }
 
         foreach (var kv in _active)
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { g.EvaluateAndEvict(hwnd); }
+            try { g.EvaluateAndEvict(hwnd, trigger); }
             catch (Exception ex) { Log.Error($"panel-guard OnWinEvent: {ex.Message}"); }
         }
     }
 
     /// <summary>Evict anything already sitting on a guarded monitor (e.g. an
     /// app the user left maximized there before the kiosk launched). One
-    /// EnumWindows pass; the callback evaluates every active guard.</summary>
-    private static void SweepAll()
+    /// EnumWindows pass; the callback evaluates every active guard. Returns
+    /// how many windows were relocated.</summary>
+    private static int Sweep(Trigger trigger)
     {
-        Native.EnumWindows(&OnEnumWindow, IntPtr.Zero);
+        var pass = new SweepPass { Trigger = trigger };
+        Native.EnumWindows(&OnEnumWindow, (IntPtr)(&pass));
+        return pass.Relocated;
     }
+
+    private struct SweepPass
+    {
+        public Trigger Trigger;
+        public int Relocated;
+    }
+
+    private enum Trigger { Start, Show, Foreground, MoveEnd, Unlock, DisplayChange }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static int OnEnumWindow(IntPtr hwnd, IntPtr lParam)
     {
+        var pass = (SweepPass*)lParam;
         foreach (var kv in _active)
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { g.EvaluateAndEvict(hwnd); }
+            try { if (g.EvaluateAndEvict(hwnd, pass->Trigger)) pass->Relocated++; }
             catch (Exception ex) { Log.Error($"panel-guard sweep: {ex.Message}"); }
         }
         return 1; // TRUE - continue enumeration
     }
 
-    private void EvaluateAndEvict(IntPtr hwnd)
+    private bool EvaluateAndEvict(IntPtr hwnd, Trigger trigger)
     {
-        if (!_hasFallback) return;
-        if (_sessionLocked) return;
+        if (_sessionLocked) return false;
         var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
         if (root == IntPtr.Zero) root = hwnd;
-        if (root == _kioskHwnd) return;
+        if (root == _kioskHwnd) return false;
         // Is the window actually on the panel? Use the same nearest-monitor
         // rule Windows uses to assign a window to a display, so we agree with
         // the OS about which monitor "owns" it. Checked before ShouldEvict:
         // that predicate ends in a process-image query only windows resting
         // on the panel should pay.
-        if (Native.MonitorFromWindow(root, Native.MONITOR_DEFAULTTONEAREST) != _panelMonitor) return;
-        if (!ShouldEvict(root)) return;
-        Relocate(root);
+        if (!PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(root), _panelBounds)) return false;
+        if (!ShouldEvict(root)) return false;
+        if (FindFallback() is not { } work) return false;
+        Relocate(root, work, trigger);
+        return true;
     }
 
     private bool ShouldEvict(IntPtr hwnd)
@@ -314,7 +333,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         finally { Native.CloseHandle(h); }
     }
 
-    private void Relocate(IntPtr hwnd)
+    private static void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger)
     {
         // SetWindowPlacement on an already-maximized window updates its stored
         // restore rect but does NOT move the maximized window to another
@@ -327,18 +346,18 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         Native.GetWindowRect(hwnd, out var r);
         var (left, top) = PanelGuardGeometry.ClampTopLeft(
             r.Left, r.Top, r.Width, r.Height,
-            _fallbackWork.Left, _fallbackWork.Top, _fallbackWork.Right, _fallbackWork.Bottom);
+            work.Left, work.Top, work.Right, work.Bottom);
         Native.SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0,
             Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
 
         if (wasMaximized)
         {
             Native.ShowWindow(hwnd, Native.SW_SHOWMAXIMIZED);
-            Log.Info($"panel-guard relocated maximized hwnd=0x{hwnd:X} -> {left},{top}");
+            Log.Info($"panel-guard relocated maximized hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger}");
         }
         else
         {
-            Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top}");
+            Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger}");
         }
     }
 
