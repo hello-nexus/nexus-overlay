@@ -84,7 +84,7 @@ public class PanelGuardGeometryTests
     [Fact]
     public void EvictionTarget_SamePanelReenumerated_StillEvicts()
     {
-        // The Y70 log: same bounds and id, new enumeration order.
+        // Same bounds and id: the enumeration order does not matter.
         Assert.Equal(0, Target(PanelRect, [Left, Right, LivePanel]));
         Assert.Equal(1, Target(PanelRect, [LivePanel, Left, Right]));
     }

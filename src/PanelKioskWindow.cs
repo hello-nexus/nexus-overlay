@@ -210,9 +210,11 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// fresh bounds directly from WM_DISPLAYCHANGE, ahead of the owner's
     /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes
     /// while it is not on the primary display.</param>
+    /// <param name="stableDisplayId">The id the owner already matched this
+    /// monitor by; a second lookup here could briefly return a fallback id.</param>
     public PanelKioskWindow(MonitorInfo monitor, string navigationUrl, bool guardMonitor,
         bool refitOnDisplayChange = false, bool seeThrough = false, bool compatibilityRendering = false,
-        bool topmost = true, bool clickThrough = false, bool isPrimary = false)
+        bool topmost = true, bool clickThrough = false, bool isPrimary = false, string? stableDisplayId = null)
     {
         _seeThrough = seeThrough;
         _isPrimary = isPrimary;
@@ -226,7 +228,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         var refreshHz = Native.GetDisplayRefreshHz(monitor.DeviceName);
         _navigationUrl = refreshHz > 0 ? $"{navigationUrl}&displayHz={refreshHz}" : navigationUrl;
         _refitOnDisplayChange = refitOnDisplayChange;
-        _stableDisplayId = DisplayIdentity.ResolveStableId(monitor.DeviceName);
+        _stableDisplayId = stableDisplayId ?? DisplayIdentity.ResolveStableId(monitor.DeviceName);
 
         // Suppress the cursor-warp-on-touch for this monitor while the kiosk
         // is open; balanced in Dispose (also via the ctor's catch path).
