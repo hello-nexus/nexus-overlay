@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Nexus.Overlay.Win32;
@@ -22,11 +23,79 @@ internal sealed unsafe partial class PanelMonitorGuard
     private static readonly LineBudget _relocationLines = new(perWindow: 12, total: 200);
     // Separate, so windows Windows parks on the panel while locked use up nothing else.
     private static readonly LineBudget _lockedLines = new(perWindow: 3, total: 100);
+    // Separate, so a window's other lines cannot use up the one that says it was missed.
+    private static readonly LineBudget _leftLines = new(perWindow: 12, total: 200);
     private static readonly LineBudget _summaryLines = new(perWindow: 500, total: 500);
 
     private static IntPtr _hookMinimizeEnd;
     private static IntPtr _hookUncloaked;
     private static (long Count, DateTime Last) _systemEvents, _showEvents, _minimizeEndEvents, _uncloakedEvents;
+
+    // Every top-level window at the last check, replaced by each check.
+    private static Dictionary<IntPtr, PanelStay> _stays = new();
+    private static Dictionary<IntPtr, PanelStay> _nextStays = new();
+    private static (long Count, DateTime? Last, double MaxMs) _checks;
+
+    /// <summary>
+    /// Logs a window that stays on a panel although the guard could move it.
+    /// Called from the state poll, so it stops while the service is unreachable;
+    /// the check time on the other panel-diag lines then falls behind. Reads the
+    /// event and sweep history but never writes to it.
+    /// </summary>
+    public static void CheckLeftOnPanel()
+    {
+        var now = DateTime.UtcNow;
+        if (_sessionLocked || _active.IsEmpty || !PanelStay.IsDue(_checks.Last, now)) return;
+        try
+        {
+            var started = Stopwatch.GetTimestamp();
+            var pass = new CheckPass { Now = now, Previous = _checks.Last };
+            _checks = (_checks.Count + 1, now, _checks.MaxMs);
+            _nextStays.Clear();
+            Native.EnumWindows(&OnCheckWindow, (IntPtr)(&pass));
+            (_stays, _nextStays) = (_nextStays, _stays);
+            _checks.MaxMs = Math.Max(_checks.MaxMs, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+        catch (Exception ex) { Log.Error($"panel-diag check: {ex.Message}"); }
+    }
+
+    private struct CheckPass
+    {
+        public DateTime Now;
+        public DateTime? Previous;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static int OnCheckWindow(IntPtr hwnd, IntPtr lParam)
+    {
+        try
+        {
+            var pass = (CheckPass*)lParam;
+            var seen = ObserveForCheck(hwnd);
+            PanelStay? known = _stays.TryGetValue(hwnd, out var k) ? k : null;
+            var (next, log) = PanelStay.Step(known, seen, pass->Previous, pass->Now);
+            _nextStays[hwnd] = next;
+            if (log) LogLeft(hwnd, seen, next);
+        }
+        catch (Exception ex) { Log.Error($"panel-diag check: {ex.Message}"); }
+        return 1; // TRUE - continue enumeration
+    }
+
+    private static void LogLeft(IntPtr hwnd, WindowState seen, PanelStay stay)
+        => Write(_leftLines, hwnd,
+            () => $"panel-diag left on panel hwnd=0x{hwnd:X} proc={ProcessOf(hwnd)} state={(Native.IsZoomed(hwnd) ? "maximized" : "normal")} mon={WindowState.Text(seen.Monitor)} {stay.Describe()} target={NoTargetReason(seen) ?? "ok"} {_history.Describe(hwnd, seen.ProcessId)} {HooksAlive()}");
+
+    // Cheapest first: hidden windows stop at one call, windows off the panel at
+    // their monitor. Only a window on a panel gets the full filter, whose
+    // process query comes last.
+    private static WindowState ObserveForCheck(IntPtr hwnd)
+    {
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        if (!Native.IsWindowVisible(hwnd)) return new(WindowPlace.Unknown, "hidden", null, pid);
+        var monitor = MonitorNowOrRestored(hwnd);
+        var place = PlaceOf(monitor);
+        return new(place, place == WindowPlace.Panel ? SkipReason(hwnd, (uint)Environment.ProcessId) : null, monitor, pid);
+    }
 
     private static void InstallDiagnosticHooks()
     {
@@ -66,7 +135,7 @@ internal sealed unsafe partial class PanelMonitorGuard
     {
         static string One((long Count, DateTime Last) e)
             => e.Count == 0 ? "0" : $"{e.Count}@{PanelGuardHistory.Stamp(e.Last)}";
-        return $"events system={One(_systemEvents)} show={One(_showEvents)} minimizeEnd={One(_minimizeEndEvents)} uncloaked={One(_uncloakedEvents)}";
+        return $"events system={One(_systemEvents)} show={One(_showEvents)} minimizeEnd={One(_minimizeEndEvents)} uncloaked={One(_uncloakedEvents)} checks={(_checks.Last is { } at ? $"{_checks.Count}@{PanelGuardHistory.Stamp(at)}" : "0")} checkMaxMs={_checks.MaxMs.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}";
     }
 
     private static WindowState? NoteEvent(IntPtr hwnd, uint ev)
@@ -113,6 +182,11 @@ internal sealed unsafe partial class PanelMonitorGuard
     private static string WhyNotMoved(WindowState state)
     {
         if (_sessionLocked) return "locked";
+        return NoTargetReason(state) ?? "changed-meanwhile";
+    }
+
+    private static string? NoTargetReason(WindowState state)
+    {
         var live = new List<PanelGuardGeometry.LiveMonitor>();
         foreach (var m in Monitors.Enumerate())
             live.Add(new(ToBox(m.Bounds), DisplayIdentity.ResolveStableId(m.DeviceName), m.Primary));
@@ -122,7 +196,7 @@ internal sealed unsafe partial class PanelMonitorGuard
         foreach (var panel in guarded)
             if (PanelGuardGeometry.IsOnPanel(state.Monitor, panel.Bounds)
                 && PanelGuardGeometry.WhyNoTarget(panel, live, guarded) is { } why) return why;
-        return "changed-meanwhile";
+        return null;
     }
 
     private static void NoteSwept(IntPtr hwnd, WindowState? before, bool moved, Trigger trigger)
@@ -170,6 +244,8 @@ internal sealed unsafe partial class PanelMonitorGuard
         {
             var after = Observe(hwnd);
             if (after is { } a) _history.NoteMove(hwnd, trigger.ToString(), a, DateTime.UtcNow);
+            if (after is { Place: WindowPlace.Elsewhere } away && _stays.TryGetValue(hwnd, out var stay))
+                _stays[hwnd] = stay.MovedAway(away, DateTime.UtcNow);
             Write(_relocationLines, hwnd,
                 () => $"panel-diag relocated hwnd=0x{hwnd:X} proc={ProcessOf(hwnd)} trigger={trigger} state={(wasMaximized ? "maximized" : "normal")} setPos={(error is { } e ? $"failed:{e}" : "ok")} after={after?.ToString() ?? "?"} {history}");
         }

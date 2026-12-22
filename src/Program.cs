@@ -629,6 +629,7 @@ internal static class Program
             _guardSweepPending = false;
             PanelMonitorGuard.OnDisplaysReconciled();
         }
+        PanelMonitorGuard.CheckLeftOnPanel();
         SyncKeepCursorOff();
         try { Identify.Apply(state.Identify); }
         catch (Exception ex) { Log.Error($"identify: {ex.Message}"); }
