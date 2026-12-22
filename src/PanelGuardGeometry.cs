@@ -45,6 +45,16 @@ internal static class PanelGuardGeometry
         return confirmed ? target : -1;
     }
 
+    /// <summary>For the log: why <see cref="EvictionTarget"/> leaves a window on the panel, or null when it has a target.</summary>
+    public static string? WhyNoTarget(GuardedPanel panel, IReadOnlyList<LiveMonitor> live, IReadOnlyCollection<GuardedPanel> guarded)
+    {
+        if (!DisplayIdentity.IsHardwareId(panel.Id)) return "panel-has-no-hardware-id";
+        if (EvictionTarget(panel.Bounds, panel, live, guarded) >= 0) return null;
+        foreach (var m in live)
+            if (m.Bounds == panel.Bounds && m.Id == panel.Id) return "no-target";
+        return "panel-id-not-confirmed";
+    }
+
     private static bool AnyGuards(LiveMonitor m, IReadOnlyCollection<GuardedPanel> guarded)
     {
         foreach (var g in guarded) if (IsGuarded(m, g)) return true;

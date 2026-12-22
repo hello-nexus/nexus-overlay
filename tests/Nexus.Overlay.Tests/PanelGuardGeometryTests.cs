@@ -147,4 +147,14 @@ public class PanelGuardGeometryTests
     [Fact]
     public void EvictionTarget_GuardedMonitorWithUnreadableId_IsNotATarget()
         => Assert.Equal(-1, Target(PanelRect, [Left with { Id = "" }, LivePanel], new PanelGuardGeometry.GuardedPanel(Left.Bounds, Left.Id)));
+
+    [Fact]
+    public void WhyNoTarget_NamesTheMissingPiece()
+    {
+        PanelGuardGeometry.GuardedPanel[] guarded = [Panel];
+        Assert.Null(PanelGuardGeometry.WhyNoTarget(Panel, [Left, LivePanel], guarded));
+        Assert.Equal("no-target", PanelGuardGeometry.WhyNoTarget(Panel, [LivePanel], guarded));
+        Assert.Equal("panel-id-not-confirmed", PanelGuardGeometry.WhyNoTarget(Panel, [Left, LivePanel with { Id = Right.Id }], guarded));
+        Assert.Equal("panel-has-no-hardware-id", PanelGuardGeometry.WhyNoTarget(Panel with { Id = "" }, [Left, LivePanel], guarded));
+    }
 }

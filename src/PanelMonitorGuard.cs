@@ -228,15 +228,17 @@ internal sealed unsafe partial class PanelMonitorGuard : IDisposable
             case Native.EVENT_OBJECT_SHOW: trigger = Trigger.Show; break;
             default: return;
         }
-        NoteEvent(hwnd, ev);
+        var seen = NoteEvent(hwnd, ev);
+        var moved = false;
 
         foreach (var kv in _active)
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { g.EvaluateAndEvict(hwnd, trigger); }
+            try { moved |= g.EvaluateAndEvict(hwnd, trigger); }
             catch (Exception ex) { Log.Error($"panel-guard OnWinEvent: {ex.Message}"); }
         }
+        if (!moved) LogNotMoved(hwnd, seen, trigger.ToString());
     }
 
     /// <summary>Evict anything already sitting on a guarded monitor (e.g. an
@@ -293,8 +295,10 @@ internal sealed unsafe partial class PanelMonitorGuard : IDisposable
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
         var wasMaximized = Native.IsZoomed(root);
-        Relocate(root, work, trigger);
-        LogRelocated(root, wasMaximized, trigger);
+        // Taken first: the move can raise events for this window itself.
+        var history = HistoryOf(root);
+        var error = Relocate(root, work, trigger);
+        LogRelocated(root, wasMaximized, trigger, history, error);
         return true;
     }
 
@@ -362,7 +366,8 @@ internal sealed unsafe partial class PanelMonitorGuard : IDisposable
         finally { Native.CloseHandle(h); }
     }
 
-    private static void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger)
+    // Returns the SetWindowPos error for the log, null when it succeeded.
+    private static int? Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger)
     {
         // SetWindowPlacement on an already-maximized window updates its stored
         // restore rect but does NOT move the maximized window to another
@@ -376,8 +381,9 @@ internal sealed unsafe partial class PanelMonitorGuard : IDisposable
         var (left, top) = PanelGuardGeometry.ClampTopLeft(
             r.Left, r.Top, r.Width, r.Height,
             work.Left, work.Top, work.Right, work.Bottom);
-        Native.SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0,
-            Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        int? error = Native.SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0,
+            Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE)
+            ? null : Marshal.GetLastWin32Error();
 
         if (wasMaximized)
         {
@@ -388,6 +394,7 @@ internal sealed unsafe partial class PanelMonitorGuard : IDisposable
         {
             Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger}");
         }
+        return error;
     }
 
     public void Dispose()
