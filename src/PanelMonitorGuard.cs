@@ -22,7 +22,7 @@ namespace Nexus.Overlay;
 /// <c>EVENT_OBJECT_LOCATIONCHANGE</c>: acting on location-change would yank a
 /// window out from under the cursor mid-drag and spin the CPU.
 /// </summary>
-internal sealed unsafe class PanelMonitorGuard : IDisposable
+internal sealed unsafe partial class PanelMonitorGuard : IDisposable
 {
     // One guard per kiosk window (Y70 kiosk + each promoted-monitor kiosk).
     // The WinEvent and EnumWindows callbacks must be static
@@ -82,6 +82,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         var guard = new PanelMonitorGuard(kioskHwnd, new(ToBox(panel.Bounds), stableDisplayId));
         _active[guard._guardId] = guard;
         guard.InstallHooks();
+        InstallDiagnosticHooks();
         Sweep(Trigger.Start);
 
         var b = panel.Bounds;
@@ -186,9 +187,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private static KioskBounds.Box ToBox(Native.RECT r) => new(r.Left, r.Top, r.Right, r.Bottom);
 
     private static KioskBounds.Box? MonitorBoundsOf(IntPtr hwnd)
+        => BoundsOf(Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST));
+
+    private static KioskBounds.Box? BoundsOf(IntPtr monitor)
     {
         var info = new Native.MonitorInfoNative { cbSize = Marshal.SizeOf<Native.MonitorInfoNative>() };
-        var monitor = Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST);
         return Native.GetMonitorInfoW(monitor, ref info) ? ToBox(info.rcMonitor) : null;
     }
 
@@ -211,6 +214,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private static void OnWinEvent(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
     {
         if (hwnd == IntPtr.Zero) return;
+        NoteHookAlive(ev);
         // Whole-window events only - drop carets, cursors, scrollbars, and
         // child-control sub-objects that share the OBJECT event band.
         if (idObject != Native.OBJID_WINDOW || idChild != Native.CHILDID_SELF) return;
@@ -224,6 +228,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             case Native.EVENT_OBJECT_SHOW: trigger = Trigger.Show; break;
             default: return;
         }
+        NoteEvent(hwnd, ev);
 
         foreach (var kv in _active)
         {
@@ -242,6 +247,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     {
         var pass = new SweepPass { Trigger = trigger };
         Native.EnumWindows(&OnEnumWindow, (IntPtr)(&pass));
+        LogSweepEnd(trigger, pass.Relocated);
         return pass.Relocated;
     }
 
@@ -257,13 +263,16 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private static int OnEnumWindow(IntPtr hwnd, IntPtr lParam)
     {
         var pass = (SweepPass*)lParam;
+        var before = Observe(hwnd);
+        var moved = false;
         foreach (var kv in _active)
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { if (g.EvaluateAndEvict(hwnd, pass->Trigger)) pass->Relocated++; }
+            try { if (g.EvaluateAndEvict(hwnd, pass->Trigger)) { pass->Relocated++; moved = true; } }
             catch (Exception ex) { Log.Error($"panel-guard sweep: {ex.Message}"); }
         }
+        NoteSwept(hwnd, before, moved, pass->Trigger);
         return 1; // TRUE - continue enumeration
     }
 
@@ -283,27 +292,33 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (!ShouldEvict(root)) return false;
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
+        var wasMaximized = Native.IsZoomed(root);
         Relocate(root, work, trigger);
+        LogRelocated(root, wasMaximized, trigger);
         return true;
     }
 
-    private bool ShouldEvict(IntPtr hwnd)
+    private bool ShouldEvict(IntPtr hwnd) => SkipReason(hwnd, _ownProcessId) is null;
+
+    // Null when the window may be moved. checkProcess is off only for the
+    // diagnostics of windows that are not on a panel.
+    private static string? SkipReason(IntPtr hwnd, uint ownProcessId, bool checkProcess = true)
     {
         // Foreign windows only. The hooks set SKIPOWNPROCESS, but the
         // EnumWindows sweep does not filter by process, so re-check cheaply.
         Native.GetWindowThreadProcessId(hwnd, out var pid);
-        if (pid == _ownProcessId) return false;
+        if (pid == ownProcessId) return "own";
 
-        if (!Native.IsWindow(hwnd) || !Native.IsWindowVisible(hwnd)) return false;
-        if (Native.IsIconic(hwnd)) return false; // minimized: off-screen sentinel coords
+        if (!Native.IsWindow(hwnd) || !Native.IsWindowVisible(hwnd)) return "hidden";
+        if (Native.IsIconic(hwnd)) return "minimized"; // minimized: off-screen sentinel coords
 
         var exStyle = (uint)Native.GetWindowLongW(hwnd, Native.GWL_EXSTYLE);
-        if ((exStyle & (uint)Native.WS_EX_TOOLWINDOW) != 0) return false; // helper/tray windows
+        if ((exStyle & (uint)Native.WS_EX_TOOLWINDOW) != 0) return "filtered:toolwindow"; // helper/tray windows
 
         // Skip windows DWM is cloaking (suspended UWP, or on another virtual
         // desktop) - relocating an invisible window is wrong and pointless.
         if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
-            return false;
+            return "cloaked";
 
         Span<char> cls = stackalloc char[64];
         int n;
@@ -312,33 +327,37 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         {
             var name = cls.Slice(0, n);
             foreach (var skip in ShellClasses)
-                if (name.SequenceEqual(skip)) return false;
+                if (name.SequenceEqual(skip)) return "filtered:shell";
         }
 
         // The lock notification and the lock window's own SHOW event arrive
         // through the same message queue with no ordering guarantee, so
         // lock-experience processes are exempt regardless of _sessionLocked.
-        if (IsLockScreenProcess(pid)) return false;
-        return true;
+        if (checkProcess && IsLockScreenProcess(pid)) return "filtered:lockscreen";
+        return null;
     }
 
     private static bool IsLockScreenProcess(uint pid)
+        => ProcessFileName(pid) is { } name
+            && (name.Equals("LockApp.exe", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase));
+
+    private static string? ProcessFileName(uint pid)
     {
         var h = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (h == IntPtr.Zero) return false;
+        if (h == IntPtr.Zero) return null;
         try
         {
             Span<char> path = stackalloc char[512];
             uint len = (uint)path.Length;
             fixed (char* p = path)
             {
-                if (!Native.QueryFullProcessImageNameW(h, 0, p, ref len)) return false;
+                if (!Native.QueryFullProcessImageNameW(h, 0, p, ref len)) return null;
             }
             var name = path.Slice(0, (int)len);
             int slash = name.LastIndexOf('\\');
             if (slash >= 0) name = name.Slice(slash + 1);
-            return name.Equals("LockApp.exe", StringComparison.OrdinalIgnoreCase)
-                || name.Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase);
+            return name.ToString();
         }
         finally { Native.CloseHandle(h); }
     }
@@ -380,6 +399,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (_hookSystem != IntPtr.Zero) { Native.UnhookWinEvent(_hookSystem); _hookSystem = IntPtr.Zero; }
         if (_hookObject != IntPtr.Zero) { Native.UnhookWinEvent(_hookObject); _hookObject = IntPtr.Zero; }
         _active.TryRemove(_guardId, out _);
+        if (_active.IsEmpty) RemoveDiagnosticHooks();
+        LogDisposed();
         Log.Info("panel-guard disposed");
     }
 }
