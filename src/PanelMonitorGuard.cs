@@ -42,6 +42,10 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     // and WM_WTSSESSION_CHANGE all arrive there).
     private static bool _sessionLocked;
 
+    // Explorer classes already logged as left in place, so a surface that
+    // opens again and again logs once per run.
+    private static readonly HashSet<string> _loggedShellSurfaces = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly IntPtr _kioskHwnd;
     // Bounds, not the HMONITOR: Windows issues a new handle when displays sleep
     // or re-enumerate, and a stored one then silently matches nothing.
@@ -280,15 +284,17 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // on the panel should pay.
         var windowMonitor = MonitorBoundsOf(root);
         if (!PanelGuardGeometry.IsOnPanel(windowMonitor, _panel.Bounds)) return false;
-        if (!ShouldEvict(root)) return false;
+        if (!ShouldEvict(root, out var windowClass, out var process)) return false;
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
-        Relocate(root, work, trigger);
+        Relocate(root, work, trigger, $"class={windowClass} proc={process ?? "?"}");
         return true;
     }
 
-    private bool ShouldEvict(IntPtr hwnd)
+    private bool ShouldEvict(IntPtr hwnd, out string windowClass, out string? process)
     {
+        windowClass = "";
+        process = null;
         // Foreign windows only. The hooks set SKIPOWNPROCESS, but the
         // EnumWindows sweep does not filter by process, so re-check cheaply.
         Native.GetWindowThreadProcessId(hwnd, out var pid);
@@ -313,37 +319,48 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             var name = cls.Slice(0, n);
             foreach (var skip in ShellClasses)
                 if (name.SequenceEqual(skip)) return false;
+            windowClass = name.ToString();
         }
 
         // The lock notification and the lock window's own SHOW event arrive
         // through the same message queue with no ordering guarantee, so
         // lock-experience processes are exempt regardless of _sessionLocked.
-        if (IsLockScreenProcess(pid)) return false;
+        process = ProcessName(pid);
+        if (IsLockScreenProcess(process)) return false;
+        if (PanelExplorerRule.IsShellSurface(process, windowClass))
+        {
+            if (_loggedShellSurfaces.Add(windowClass))
+                Log.Info($"panel-guard left in place class={windowClass} proc={process}; further ones are not logged");
+            return false;
+        }
         return true;
     }
 
-    private static bool IsLockScreenProcess(uint pid)
+    private static bool IsLockScreenProcess(string? name)
+        => string.Equals(name, "LockApp.exe", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "LogonUI.exe", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>File name of the process image, or null when it cannot be read.</summary>
+    private static string? ProcessName(uint pid)
     {
         var h = Native.OpenProcess(Native.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-        if (h == IntPtr.Zero) return false;
+        if (h == IntPtr.Zero) return null;
         try
         {
             Span<char> path = stackalloc char[512];
             uint len = (uint)path.Length;
             fixed (char* p = path)
             {
-                if (!Native.QueryFullProcessImageNameW(h, 0, p, ref len)) return false;
+                if (!Native.QueryFullProcessImageNameW(h, 0, p, ref len)) return null;
             }
             var name = path.Slice(0, (int)len);
             int slash = name.LastIndexOf('\\');
-            if (slash >= 0) name = name.Slice(slash + 1);
-            return name.Equals("LockApp.exe", StringComparison.OrdinalIgnoreCase)
-                || name.Equals("LogonUI.exe", StringComparison.OrdinalIgnoreCase);
+            return name.Slice(slash + 1).ToString();
         }
         finally { Native.CloseHandle(h); }
     }
 
-    private static void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger)
+    private static void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger, string source)
     {
         // SetWindowPlacement on an already-maximized window updates its stored
         // restore rect but does NOT move the maximized window to another
@@ -363,11 +380,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (wasMaximized)
         {
             Native.ShowWindow(hwnd, Native.SW_SHOWMAXIMIZED);
-            Log.Info($"panel-guard relocated maximized hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger}");
+            Log.Info($"panel-guard relocated maximized hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger} {source}");
         }
         else
         {
-            Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger}");
+            Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger} {source}");
         }
     }
 

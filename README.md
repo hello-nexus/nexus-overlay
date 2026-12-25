@@ -53,6 +53,7 @@ src/
   MonitorKioskPlan.cs     # pure spawn/close reconcile math for the monitor kiosks
   PanelMonitorGuard.cs    # relocates foreign windows off the kiosk's monitor
   PanelGuardGeometry.cs   # pure placement math for evicted windows
+  PanelExplorerRule.cs    # which explorer.exe windows the guard may move
   PanelHostMessage.cs     # pure parser for the page's nexus.panel.* host messages (hit-test rects, raise, frost, activatable)
   PanelActivation.cs      # pure activation state (nexus.panel.activatable plus widget text editing) and foreground hand-back
   PanelInputState.cs      # pure window-region, lease and raise state of a monitor kiosk
