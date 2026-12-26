@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Nexus.Overlay.Win32;
+using Trigger = Nexus.Overlay.PanelGuardTrigger;
 
 namespace Nexus.Overlay;
 
@@ -18,7 +19,8 @@ namespace Nexus.Overlay;
 /// overlay - no locking.
 ///
 /// Watches only "window came to rest" events - foreground changes, move/size
-/// drag-end, and window show - never the high-frequency
+/// drag-end, window show, restore from minimized and uncloak - never the
+/// high-frequency
 /// <c>EVENT_OBJECT_LOCATIONCHANGE</c>: acting on location-change would yank a
 /// window out from under the cursor mid-drag and spin the CPU.
 /// </summary>
@@ -54,19 +56,9 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private readonly uint _ownProcessId;
     private IntPtr _hookSystem;
     private IntPtr _hookObject;
+    private IntPtr _hookMinimizeEnd;
+    private IntPtr _hookUncloaked;
     private bool _disposed;
-
-    // Shell-owned surfaces that must never be relocated. Moving the desktop,
-    // a taskbar, the Start/Search/Task-View UI, or a transient menu/tooltip
-    // either breaks the shell or produces a visible glitch; the shell also
-    // pins most of these to the primary monitor regardless.
-    private static readonly string[] ShellClasses =
-    {
-        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
-        "NotifyIconOverflowWindow", "Windows.UI.Core.CoreWindow",
-        "XamlExplorerHostIslandWindow", "ForegroundStaging", "MultitaskingViewFrame",
-        "#32768" /* menus */, "tooltips_class32", "ComboLBox",
-    };
 
     private PanelMonitorGuard(IntPtr kioskHwnd, PanelGuardGeometry.GuardedPanel panel)
     {
@@ -200,8 +192,9 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     {
         const uint flags = Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS;
         // One hook spans the SYSTEM band (foreground .. move/size-end), a
-        // second covers OBJECT_SHOW. The callback acts on three events; the
-        // in-between IDs (menu/capture/move-start) are delivered but ignored.
+        // second covers OBJECT_SHOW. The in-between IDs
+        // (menu/capture/move-start) are delivered but ignored. MINIMIZEEND and
+        // UNCLOAKED get their own hooks, so no other IDs arrive with them.
         _hookSystem = Native.SetWinEventHook(
             Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_MOVESIZEEND,
             IntPtr.Zero, &OnWinEvent, 0, 0, flags);
@@ -209,6 +202,14 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             Native.EVENT_OBJECT_SHOW, Native.EVENT_OBJECT_SHOW,
             IntPtr.Zero, &OnWinEvent, 0, 0, flags);
         Log.Info($"panel-guard hooks installed system=0x{_hookSystem:X} object=0x{_hookObject:X}");
+        _hookMinimizeEnd = Native.SetWinEventHook(
+            Native.EVENT_SYSTEM_MINIMIZEEND, Native.EVENT_SYSTEM_MINIMIZEEND,
+            IntPtr.Zero, &OnWinEvent, 0, 0, flags);
+        _hookUncloaked = Native.SetWinEventHook(
+            Native.EVENT_OBJECT_UNCLOAKED, Native.EVENT_OBJECT_UNCLOAKED,
+            IntPtr.Zero, &OnWinEvent, 0, 0, flags);
+        if (_hookMinimizeEnd == IntPtr.Zero || _hookUncloaked == IntPtr.Zero)
+            Log.Warn($"panel-guard hook missing minimizeEnd=0x{_hookMinimizeEnd:X} uncloaked=0x{_hookUncloaked:X}");
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
@@ -226,6 +227,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             case Native.EVENT_SYSTEM_FOREGROUND: trigger = Trigger.Foreground; break;
             case Native.EVENT_SYSTEM_MOVESIZEEND: trigger = Trigger.MoveEnd; break;
             case Native.EVENT_OBJECT_SHOW: trigger = Trigger.Show; break;
+            case Native.EVENT_SYSTEM_MINIMIZEEND: trigger = Trigger.MinimizeEnd; break;
+            case Native.EVENT_OBJECT_UNCLOAKED: trigger = Trigger.Uncloaked; break;
             default: return;
         }
 
@@ -255,8 +258,6 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         public int Relocated;
     }
 
-    private enum Trigger { Start, Show, Foreground, MoveEnd, Unlock, DisplayChange }
-
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
     private static int OnEnumWindow(IntPtr hwnd, IntPtr lParam)
     {
@@ -285,10 +286,22 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         var windowMonitor = MonitorBoundsOf(root);
         if (!PanelGuardGeometry.IsOnPanel(windowMonitor, _panel.Bounds)) return false;
         if (!ShouldEvict(root, out var windowClass, out var process)) return false;
+        if (!MayMove(root, trigger, windowClass)) return false;
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
         Relocate(root, work, trigger, $"class={windowClass} proc={process ?? "?"}");
         return true;
+    }
+
+    private bool MayMove(IntPtr hwnd, Trigger trigger, string windowClass)
+    {
+        var style = (uint)Native.GetWindowLongW(hwnd, Native.GWL_STYLE);
+        var hasFrame = (style & Native.WS_CAPTION) == Native.WS_CAPTION || (style & Native.WS_THICKFRAME) != 0;
+        var isFullscreen = Native.GetWindowRect(hwnd, out var r)
+            && PanelGuardRules.IsFullscreen(ToBox(r), _panel.Bounds, hasFrame);
+        var noActivate = (Native.GetWindowLongW(hwnd, Native.GWL_EXSTYLE) & Native.WS_EX_NOACTIVATE) != 0;
+        var hasOwner = Native.GetWindow(hwnd, Native.GW_OWNER) != IntPtr.Zero;
+        return PanelGuardRules.MayMove(trigger, hasOwner, noActivate, isFullscreen, windowClass);
     }
 
     private bool ShouldEvict(IntPtr hwnd, out string windowClass, out string? process)
@@ -317,8 +330,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (n > 0)
         {
             var name = cls.Slice(0, n);
-            foreach (var skip in ShellClasses)
-                if (name.SequenceEqual(skip)) return false;
+            if (PanelGuardRules.IsShellClass(name)) return false;
             windowClass = name.ToString();
         }
 
@@ -326,7 +338,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // through the same message queue with no ordering guarantee, so
         // lock-experience processes are exempt regardless of _sessionLocked.
         process = ProcessName(pid);
-        if (IsLockScreenProcess(process)) return false;
+        if (PanelGuardRules.IsLockScreenProcess(process)) return false;
         if (PanelExplorerRule.IsShellSurface(process, windowClass))
         {
             if (_loggedShellSurfaces.Add(windowClass))
@@ -335,10 +347,6 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         }
         return true;
     }
-
-    private static bool IsLockScreenProcess(string? name)
-        => string.Equals(name, "LockApp.exe", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(name, "LogonUI.exe", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>File name of the process image, or null when it cannot be read.</summary>
     private static string? ProcessName(uint pid)
@@ -368,7 +376,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // restore→maximize transition. So for a maximized window: restore it,
         // move the windowed frame onto the fallback, then re-maximize there.
         bool wasMaximized = Native.IsZoomed(hwnd);
-        if (wasMaximized) Native.ShowWindow(hwnd, Native.SW_RESTORE);
+        bool keepInactive = PanelGuardRules.KeepInactive(trigger, Native.GetForegroundWindow() == hwnd);
+        if (wasMaximized) Native.ShowWindow(hwnd, keepInactive ? Native.SW_SHOWNOACTIVATE : Native.SW_RESTORE);
 
         Native.GetWindowRect(hwnd, out var r);
         var (left, top) = PanelGuardGeometry.ClampTopLeft(
@@ -377,7 +386,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         Native.SetWindowPos(hwnd, IntPtr.Zero, left, top, 0, 0,
             Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
 
-        if (wasMaximized)
+        if (wasMaximized && !keepInactive)
         {
             Native.ShowWindow(hwnd, Native.SW_SHOWMAXIMIZED);
             Log.Info($"panel-guard relocated maximized hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger} {source}");
@@ -396,6 +405,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // both happen on the message-loop thread (kiosk ctor / kiosk dispose).
         if (_hookSystem != IntPtr.Zero) { Native.UnhookWinEvent(_hookSystem); _hookSystem = IntPtr.Zero; }
         if (_hookObject != IntPtr.Zero) { Native.UnhookWinEvent(_hookObject); _hookObject = IntPtr.Zero; }
+        if (_hookMinimizeEnd != IntPtr.Zero) { Native.UnhookWinEvent(_hookMinimizeEnd); _hookMinimizeEnd = IntPtr.Zero; }
+        if (_hookUncloaked != IntPtr.Zero) { Native.UnhookWinEvent(_hookUncloaked); _hookUncloaked = IntPtr.Zero; }
         _active.TryRemove(_guardId, out _);
         Log.Info("panel-guard disposed");
     }

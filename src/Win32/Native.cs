@@ -417,6 +417,7 @@ internal static unsafe class Native
 
     public const uint GW_HWNDNEXT = 2;
     public const uint GW_HWNDPREV = 3;
+    public const uint GW_OWNER = 4;
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetTopWindow(IntPtr hWnd);
@@ -586,7 +587,9 @@ internal static unsafe class Native
     // on, or is dragged onto, a monitor we want kept clear.
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+    public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_SHOW = 0x8002;
+    public const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
 
     // dwFlags for SetWinEventHook. OUTOFCONTEXT delivers callbacks on the
     // registering thread via its message loop (no DLL injection); SKIPOWNPROCESS
