@@ -26,6 +26,7 @@
     <Compile Include="..\..\src\PanelGuardGeometry.cs" Link="src\PanelGuardGeometry.cs" />
     <Compile Include="..\..\src\PanelExplorerRule.cs" Link="src\PanelExplorerRule.cs" />
     <Compile Include="..\..\src\PanelGuardRules.cs" Link="src\PanelGuardRules.cs" />
+    <Compile Include="..\..\src\PanelUnmaximizedWindows.cs" Link="src\PanelUnmaximizedWindows.cs" />
     <Compile Include="..\..\src\DashboardPlacement.cs" Link="src\DashboardPlacement.cs" />
     <Compile Include="..\..\src\CursorGuardGeometry.cs" Link="src\CursorGuardGeometry.cs" />
     <Compile Include="..\..\src\CursorGuardMachine.cs" Link="src\CursorGuardMachine.cs" />

@@ -48,6 +48,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     // opens again and again logs once per run.
     private static readonly HashSet<string> _loggedShellSurfaces = new(StringComparer.OrdinalIgnoreCase);
 
+    // New-trigger windows skipped because they still counted as hidden: one line
+    // per trigger and reason per run.
+    private static readonly HashSet<(Trigger, string)> _loggedStillHidden = new();
+
+    private readonly PanelUnmaximizedWindows _leftUnmaximized = new();
     private readonly IntPtr _kioskHwnd;
     // Bounds, not the HMONITOR: Windows issues a new handle when displays sleep
     // or re-enumerate, and a stored one then silently matches nothing.
@@ -278,6 +283,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
         if (root == IntPtr.Zero) root = hwnd;
         if (root == _kioskHwnd) return false;
+        if (trigger == Trigger.Foreground) MaximizeIfLeftUnmaximized(root);
+        else if (trigger == Trigger.MoveEnd) _leftUnmaximized.Forget(root);
         // Is the window actually on the panel? Use the same nearest-monitor
         // rule Windows uses to assign a window to a display, so we agree with
         // the OS about which monitor "owns" it. Checked before ShouldEvict:
@@ -285,7 +292,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // on the panel should pay.
         var windowMonitor = MonitorBoundsOf(root);
         if (!PanelGuardGeometry.IsOnPanel(windowMonitor, _panel.Bounds)) return false;
-        if (!ShouldEvict(root, out var windowClass, out var process)) return false;
+        if (!ShouldEvict(root, trigger, out var windowClass, out var process)) return false;
         if (!MayMove(root, trigger, windowClass)) return false;
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
@@ -304,7 +311,21 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         return PanelGuardRules.MayMove(trigger, hasOwner, noActivate, isFullscreen, windowClass);
     }
 
-    private bool ShouldEvict(IntPtr hwnd, out string windowClass, out string? process)
+    private void MaximizeIfLeftUnmaximized(IntPtr hwnd)
+    {
+        if (_leftUnmaximized.Count == 0) return;
+        Native.GetWindowThreadProcessId(hwnd, out var pid);
+        Native.GetWindowRect(hwnd, out var r);
+        if (!_leftUnmaximized.TakeForMaximize(hwnd, pid, ToBox(r),
+                isActive: Native.GetForegroundWindow() == hwnd,
+                isMinimized: Native.IsIconic(hwnd),
+                isOnPanel: PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(hwnd), _panel.Bounds)))
+            return;
+        Native.ShowWindow(hwnd, Native.SW_SHOWMAXIMIZED);
+        Log.Info($"panel-guard maximized again hwnd=0x{hwnd:X} trigger={Trigger.Foreground}");
+    }
+
+    private bool ShouldEvict(IntPtr hwnd, Trigger trigger, out string windowClass, out string? process)
     {
         windowClass = "";
         process = null;
@@ -314,7 +335,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (pid == _ownProcessId) return false;
 
         if (!Native.IsWindow(hwnd) || !Native.IsWindowVisible(hwnd)) return false;
-        if (Native.IsIconic(hwnd)) return false; // minimized: off-screen sentinel coords
+        // minimized: off-screen sentinel coords
+        var stillHidden = Native.IsIconic(hwnd) ? "minimized" : null;
 
         var exStyle = (uint)Native.GetWindowLongW(hwnd, Native.GWL_EXSTYLE);
         if ((exStyle & (uint)Native.WS_EX_TOOLWINDOW) != 0) return false; // helper/tray windows
@@ -322,7 +344,8 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // Skip windows DWM is cloaking (suspended UWP, or on another virtual
         // desktop) - relocating an invisible window is wrong and pointless.
         if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
-            return false;
+            stillHidden ??= "cloaked";
+        if (stillHidden is not null && !PanelGuardRules.IsReturn(trigger)) return false;
 
         Span<char> cls = stackalloc char[64];
         int n;
@@ -339,7 +362,14 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // lock-experience processes are exempt regardless of _sessionLocked.
         process = ProcessName(pid);
         if (PanelGuardRules.IsLockScreenProcess(process)) return false;
-        if (PanelExplorerRule.IsShellSurface(process, windowClass))
+        var shellSurface = PanelExplorerRule.IsShellSurface(process, windowClass);
+        if (stillHidden is not null)
+        {
+            if (!shellSurface && _loggedStillHidden.Add((trigger, stillHidden)))
+                Log.Info($"panel-guard skipped trigger={trigger} still={stillHidden} class={windowClass} proc={process ?? "?"}; further ones are not logged");
+            return false;
+        }
+        if (shellSurface)
         {
             if (_loggedShellSurfaces.Add(windowClass))
                 Log.Info($"panel-guard left in place class={windowClass} proc={process}; further ones are not logged");
@@ -368,7 +398,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         finally { Native.CloseHandle(h); }
     }
 
-    private static void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger, string source)
+    private void Relocate(IntPtr hwnd, Native.RECT work, Trigger trigger, string source)
     {
         // SetWindowPlacement on an already-maximized window updates its stored
         // restore rect but does NOT move the maximized window to another
@@ -393,6 +423,12 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         }
         else
         {
+            if (wasMaximized)
+            {
+                Native.GetWindowThreadProcessId(hwnd, out var pid);
+                Native.GetWindowRect(hwnd, out var placed);
+                _leftUnmaximized.Remember(hwnd, pid, ToBox(placed));
+            }
             Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger} {source}");
         }
     }
@@ -407,6 +443,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (_hookObject != IntPtr.Zero) { Native.UnhookWinEvent(_hookObject); _hookObject = IntPtr.Zero; }
         if (_hookMinimizeEnd != IntPtr.Zero) { Native.UnhookWinEvent(_hookMinimizeEnd); _hookMinimizeEnd = IntPtr.Zero; }
         if (_hookUncloaked != IntPtr.Zero) { Native.UnhookWinEvent(_hookUncloaked); _hookUncloaked = IntPtr.Zero; }
+        _leftUnmaximized.Clear();
         _active.TryRemove(_guardId, out _);
         Log.Info("panel-guard disposed");
     }

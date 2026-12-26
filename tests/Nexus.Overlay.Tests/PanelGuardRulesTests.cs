@@ -76,11 +76,18 @@ public class PanelGuardRulesTests
 
     // These two hold for every trigger.
     [Theory]
+    [InlineData("Progman", true)]
+    [InlineData("WorkerW", true)]
+    [InlineData("Shell_TrayWnd", true)]
+    [InlineData("Shell_SecondaryTrayWnd", true)]
+    [InlineData("NotifyIconOverflowWindow", true)]
+    [InlineData("Windows.UI.Core.CoreWindow", true)]
+    [InlineData("XamlExplorerHostIslandWindow", true)]
+    [InlineData("ForegroundStaging", true)]
+    [InlineData("MultitaskingViewFrame", true)]
     [InlineData("#32768", true)]
     [InlineData("tooltips_class32", true)]
     [InlineData("ComboLBox", true)]
-    [InlineData("Shell_TrayWnd", true)]
-    [InlineData("Windows.UI.Core.CoreWindow", true)]
     [InlineData(AppClass, false)]
     [InlineData("", false)]
     public void MenusTooltipsAndShellWindows_AreLeft(string windowClass, bool left)

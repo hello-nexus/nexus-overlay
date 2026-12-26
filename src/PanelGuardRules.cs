@@ -44,7 +44,7 @@ internal static class PanelGuardRules
 
     // Restored from minimized or uncloaked. Both can happen without the user
     // touching the window, hence the extra limits below.
-    private static bool IsReturn(PanelGuardTrigger trigger)
+    public static bool IsReturn(PanelGuardTrigger trigger)
         => trigger is PanelGuardTrigger.MinimizeEnd or PanelGuardTrigger.Uncloaked;
 
     /// <summary>Whether the trigger may move this window. A return moves only
@@ -56,7 +56,7 @@ internal static class PanelGuardRules
                 && !windowClass.Equals("Xaml_WindowedPopupClass", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Whether a maximized window must be moved without activating it.
-    /// It then stays unmaximized, because maximizing activates.</summary>
+    /// It then stays unmaximized, because maximizing activates; see <see cref="PanelUnmaximizedWindows"/>.</summary>
     public static bool KeepInactive(PanelGuardTrigger trigger, bool isActive)
         => IsReturn(trigger) && !isActive;
 }

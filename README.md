@@ -55,6 +55,7 @@ src/
   PanelGuardGeometry.cs   # pure placement math for evicted windows
   PanelExplorerRule.cs    # which explorer.exe windows the guard may move
   PanelGuardRules.cs      # which windows the guard leaves on the panel
+  PanelUnmaximizedWindows.cs # windows the guard maximizes again once they are active
   PanelHostMessage.cs     # pure parser for the page's nexus.panel.* host messages (hit-test rects, raise, frost, activatable)
   PanelActivation.cs      # pure activation state (nexus.panel.activatable plus widget text editing) and foreground hand-back
   PanelInputState.cs      # pure window-region, lease and raise state of a monitor kiosk
