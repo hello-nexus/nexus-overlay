@@ -241,6 +241,33 @@ public class CursorGuardMachineTests
     }
 
     [Fact]
+    public void KeepOff_SwitchedOffDuringAHeldTouch_TheCursorStillWaitsForTheRelease()
+    {
+        var world = SingleKiosk(keepOff: true);
+        var m = new CursorGuardMachine(world);
+        m.Start((960, 600));
+        TouchHook(m, (2470, 2222), (960, 600), 1000, move: true);
+        world.MouseButtonDown = true;
+        world.KeepOffList.Clear();
+        Assert.Equal(GuardEventKind.WaitForTouch, m.CursorMoved((2470, 2222), 9000).Kind);
+        world.MouseButtonDown = false;
+        Assert.Equal((960, 600), m.CursorMoved((2470, 2222), 9001).Target);
+    }
+
+    [Fact]
+    public void KeepOff_AFinishedTouchDoesNotDelayALaterOne()
+    {
+        var world = SingleKiosk(keepOff: true);
+        var m = new CursorGuardMachine(world);
+        m.Start((960, 600));
+        TouchHook(m, (2470, 2222), (960, 600), 1000, move: true);
+        Hook(m, (960, 610), (1919, 610), 1010);
+        m.CursorMoved((960, 610), 5000);
+        world.MouseButtonDown = true;
+        Assert.Equal((960, 610), m.CursorMoved((2470, 2222), 9000).Target);
+    }
+
+    [Fact]
     public void KeepOff_TheMouseIsStillStoppedAfterATap()
     {
         var m = new CursorGuardMachine(SingleKiosk(keepOff: true));

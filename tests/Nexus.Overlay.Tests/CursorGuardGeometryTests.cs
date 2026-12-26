@@ -144,7 +144,7 @@ public class CursorGuardGeometryTests
         Assert.Equal(expected, CursorGuardGeometry.IsTouchOrPen(extraInfo));
 
     [Theory]
-    [InlineData(0xFF515791u, true)] // measured on the Y70
+    [InlineData(0xFF515791u, true)]
     [InlineData(0xFF515780u, true)]
     [InlineData(0xFF515710u, false)]
     [InlineData(0u, false)]

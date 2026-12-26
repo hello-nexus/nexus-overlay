@@ -151,12 +151,12 @@ internal sealed class CursorGuardMachine
     public GuardEventResult CursorMoved((int X, int Y) cursor, long nowMs)
     {
         var keepOff = _world.OnKeepOffPanel(cursor);
-        if (keepOff && _touchUsesCursor)
+        if (_touchUsesCursor)
         {
-            // Moving the cursor away before the button is released would release it on another monitor.
-            if (nowMs - _touchAtMs < TouchSettleMs || _world.MouseButtonDown)
-                return new GuardEventResult(GuardEventKind.WaitForTouch);
-            _touchUsesCursor = false;
+            // Moving the cursor away before the button is released would release it on another monitor,
+            // also when the setting went off during the touch.
+            if (nowMs - _touchAtMs >= TouchSettleMs && !_world.MouseButtonDown) _touchUsesCursor = false;
+            else if (keepOff || InKiosk(cursor)) return new GuardEventResult(GuardEventKind.WaitForTouch);
         }
         var entry = MouseEntryVerdict.None;
         var slidePx = 0;

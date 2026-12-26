@@ -10,14 +10,14 @@ namespace Nexus.Overlay;
 /// Stops a tap on a panel-kiosk touchscreen from stranding the desktop cursor
 /// on it. Touching a touchscreen whose monitor differs from the cursor's makes
 /// Windows teleport the single shared cursor to the contact point via
-/// SetCursorPos. That move carries no mouse message (a WH_MOUSE_LL hook never
-/// sees it - verified on the Y70), so it can't be blocked; it can only be
-/// undone. WebView2 hides the cursor on touch, so the teleport is invisible
+/// SetCursorPos. For a window that handles touch, that move carries no mouse
+/// message (a WH_MOUSE_LL hook never sees it - verified on the Y70), so it can't
+/// be blocked; it can only be undone. WebView2 hides the cursor on touch, so the teleport is invisible
 /// until the user moves the physical mouse, when the pointer reappears under
 /// the last tap instead of where they left it.
 ///
 /// Two hooks, both event-driven:
-///   * WH_MOUSE_LL records the physical mouse position. Touch generates no
+///   * WH_MOUSE_LL records the physical mouse position. Such a touch generates no
 ///     mouse events, so <see cref="CursorGuardMachine.LastMousePt"/> only ever reflects the real
 ///     mouse - the signal that tells a genuine mouse move onto the panel from a
 ///     touch teleport.
