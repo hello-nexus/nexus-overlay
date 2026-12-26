@@ -143,6 +143,14 @@ public class CursorGuardGeometryTests
     public void IsTouchOrPen_MatchesTheTouchSignature(uint extraInfo, bool expected) =>
         Assert.Equal(expected, CursorGuardGeometry.IsTouchOrPen(extraInfo));
 
+    [Theory]
+    [InlineData(0xFF515791u, true)] // measured on the Y70
+    [InlineData(0xFF515780u, true)]
+    [InlineData(0xFF515710u, false)]
+    [InlineData(0u, false)]
+    public void IsTouch_LeavesPenOut(uint extraInfo, bool expected) =>
+        Assert.Equal(expected, CursorGuardGeometry.IsTouch(extraInfo));
+
     // A portrait kiosk right of the primary and offset a little lower, so a narrow
     // gap sits above it and the two share the rest of the primary's right edge.
     private static readonly (int Left, int Top, int Right, int Bottom) YRight = (1920, 22, 3020, 3862);

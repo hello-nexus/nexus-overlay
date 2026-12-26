@@ -38,7 +38,9 @@ namespace Nexus.Overlay;
 /// When a display change leaves no other monitor to return to (the others went to
 /// sleep), the guard remembers where the mouse was and returns the cursor there once a monitor comes back.
 /// <see cref="KeepOffBounds"/> (each panel's "keep the mouse off" setting)
-/// also stops the mouse itself from entering those panels.
+/// also stops the mouse itself from entering those panels. A touch there still gets through: for a
+/// window that only handles the mouse, Windows turns it into mouse input that needs the cursor, so the
+/// cursor goes back once that input is done.
 ///
 /// The decisions live in <see cref="CursorGuardMachine"/>; the callbacks here only
 /// feed it and carry out what it returns. The hooks are global, so they live only
@@ -56,6 +58,9 @@ internal static unsafe class TouchCursorGuard
         public bool HasKeepOff => _keepOffBounds.Length > 0;
 
         public bool OnKeepOffPanel((int X, int Y) p) => TouchCursorGuard.OnKeepOffPanel(new Native.POINT { x = p.X, y = p.Y });
+
+        public bool MouseButtonDown =>
+            Native.GetAsyncKeyState(Native.VK_LBUTTON) < 0 || Native.GetAsyncKeyState(Native.VK_RBUTTON) < 0;
 
         public bool MonitorStillAt((int X, int Y) p, (int Left, int Top, int Right, int Bottom) cachedRect)
         {
@@ -90,6 +95,9 @@ internal static unsafe class TouchCursorGuard
     private static long _nextMoveLogAt;
     private static int _unloggedMoves;
     private static int _refreshes;
+    // No cursor event follows a touch's button release, so a timer asks again.
+    private const uint TouchRecheckMs = 50;
+    private static UIntPtr _touchTimer;
     // Both callbacks read this cache; Acquire and OnDisplayChange refresh it.
     private static (int Left, int Top, int Right, int Bottom)[] _monitorRects = Array.Empty<(int, int, int, int)>();
 
@@ -133,6 +141,7 @@ internal static unsafe class TouchCursorGuard
         if (_refCount == 0 || --_refCount != 0) return;
         if (_mouseHook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
         if (_winEventHook != IntPtr.Zero) { Native.UnhookWinEvent(_winEventHook); _winEventHook = IntPtr.Zero; }
+        StopTouchTimer();
         FlushMoveLog();
         Log.Info("touch-cursor-guard removed");
     }
@@ -256,7 +265,8 @@ internal static unsafe class TouchCursorGuard
                 var hook = (Native.MSLLHOOKSTRUCT*)lParam;
                 var isWmMouseMove = wParam == Native.WM_MOUSEMOVE;
                 var result = Machine.Hook((hook->pt.x, hook->pt.y), (c.x, c.y), isWmMouseMove,
-                    isWmMouseMove && !CursorGuardGeometry.IsTouchOrPen(hook->dwExtraInfo), Environment.TickCount64);
+                    isWmMouseMove && !CursorGuardGeometry.IsTouchOrPen(hook->dwExtraInfo), Environment.TickCount64,
+                    CursorGuardGeometry.IsTouch(hook->dwExtraInfo));
                 if (result.Block) return 1;
                 if (isWmMouseMove)
                 {
@@ -281,21 +291,49 @@ internal static unsafe class TouchCursorGuard
             var realAt = _realMouseMoveAt;
             _realMouseMoveAt = -1;
             if (RealMouseSignal.IsFresh(realAt, Environment.TickCount64)) RealMouseMoved?.Invoke();
-            var result = Machine.CursorMoved((c.x, c.y), Environment.TickCount64);
-            switch (result.Kind)
-            {
-                case GuardEventKind.EntryAccepted:
-                    LogEntry(result.SlidePx);
-                    break;
-                case GuardEventKind.MoveCursor:
-                    LogMove((c.x, c.y), result.Target, result.Reason);
-                    Native.SetCursorPos(result.Target.X, result.Target.Y);
-                    break;
-                case GuardEventKind.HoldStranded:
-                    Log.Info($"touch-cursor-guard no monitor to return to; holding {result.Target.X},{result.Target.Y}");
-                    break;
-            }
+            JudgeCursor(c);
         }
         catch { /* an exception must never cross back into the native event callback */ }
+    }
+
+    private static void JudgeCursor(Native.POINT c)
+    {
+        var result = Machine.CursorMoved((c.x, c.y), Environment.TickCount64);
+        switch (result.Kind)
+        {
+            case GuardEventKind.EntryAccepted:
+                LogEntry(result.SlidePx);
+                break;
+            case GuardEventKind.MoveCursor:
+                LogMove((c.x, c.y), result.Target, result.Reason);
+                Native.SetCursorPos(result.Target.X, result.Target.Y);
+                break;
+            case GuardEventKind.HoldStranded:
+                Log.Info($"touch-cursor-guard no monitor to return to; holding {result.Target.X},{result.Target.Y}");
+                break;
+            case GuardEventKind.WaitForTouch:
+                if (_touchTimer == UIntPtr.Zero)
+                    _touchTimer = Native.SetTimer(IntPtr.Zero, UIntPtr.Zero, TouchRecheckMs,
+                        (IntPtr)(delegate* unmanaged[Stdcall]<IntPtr, uint, UIntPtr, uint, void>)&TouchTimerProc);
+                break;
+        }
+    }
+
+    private static void StopTouchTimer()
+    {
+        if (_touchTimer == UIntPtr.Zero) return;
+        Native.KillTimer(IntPtr.Zero, _touchTimer);
+        _touchTimer = UIntPtr.Zero;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static void TouchTimerProc(IntPtr hwnd, uint msg, UIntPtr id, uint time)
+    {
+        try
+        {
+            StopTouchTimer();
+            if (_refCount > 0 && Native.GetCursorPos(out var c)) JudgeCursor(c);
+        }
+        catch { /* an exception must never cross back into the native timer callback */ }
     }
 }

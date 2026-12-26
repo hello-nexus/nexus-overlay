@@ -16,6 +16,7 @@ public class CursorGuardMachineTests
         public IReadOnlyList<(int Left, int Top, int Right, int Bottom)> Monitors => MonitorList;
         public IReadOnlyList<(int Left, int Top, int Right, int Bottom)> Kiosks => KioskList;
         public bool HasKeepOff => KeepOffList.Count > 0;
+        public bool MouseButtonDown { get; set; }
 
         // The layout the guard reads once it re-reads monitors, when a display change has landed.
         public List<(int Left, int Top, int Right, int Bottom)>? AfterRefresh { get; set; }
@@ -204,6 +205,75 @@ public class CursorGuardMachineTests
         var m = new CursorGuardMachine(SingleKiosk(keepOff: true));
         m.Start((1914, 300));
         Assert.True(Hook(m, (1930, 300), (1915, 300), 1000).Block);
+    }
+
+    private static GuardHookResult TouchHook(CursorGuardMachine m, (int X, int Y) raw, (int X, int Y) cursor, long t,
+        bool move) => m.Hook(raw, cursor, isWmMouseMove: move, isUntaggedMouseMove: false, t, isTouch: true);
+
+    [Fact]
+    public void KeepOff_ATapPassesAndTheCursorGoesBackToTheMouse()
+    {
+        var m = new CursorGuardMachine(SingleKiosk(keepOff: true));
+        m.Start((960, 600));
+        Assert.False(TouchHook(m, (2470, 2222), (960, 600), 1000, move: true).Block);
+        Assert.Equal(GuardEventKind.WaitForTouch, m.CursorMoved((2470, 2222), 1000).Kind);
+        Assert.False(TouchHook(m, (2470, 2222), (2470, 2222), 1001, move: false).Block);
+        Assert.False(TouchHook(m, (2470, 2222), (2470, 2222), 1002, move: false).Block);
+        Assert.Equal((960, 600), m.LastMousePt);
+        Assert.Equal(GuardEventKind.WaitForTouch, m.CursorMoved((2470, 2222), 1002 + CursorGuardMachine.TouchSettleMs - 1).Kind);
+        var result = m.CursorMoved((2470, 2222), 1002 + CursorGuardMachine.TouchSettleMs);
+        Assert.Equal(GuardEventKind.MoveCursor, result.Kind);
+        Assert.Equal((960, 600), result.Target);
+        Assert.Equal("keep-off", result.Reason);
+    }
+
+    [Fact]
+    public void KeepOff_AHeldTouchKeepsTheCursorUntilItIsReleased()
+    {
+        var world = SingleKiosk(keepOff: true);
+        var m = new CursorGuardMachine(world);
+        m.Start((960, 600));
+        TouchHook(m, (2470, 2222), (960, 600), 1000, move: true);
+        world.MouseButtonDown = true;
+        Assert.Equal(GuardEventKind.WaitForTouch, m.CursorMoved((2470, 2222), 9000).Kind);
+        world.MouseButtonDown = false;
+        Assert.Equal((960, 600), m.CursorMoved((2470, 2222), 9001).Target);
+    }
+
+    [Fact]
+    public void KeepOff_TheMouseIsStillStoppedAfterATap()
+    {
+        var m = new CursorGuardMachine(SingleKiosk(keepOff: true));
+        m.Start((1914, 300));
+        TouchHook(m, (2470, 2222), (1914, 300), 1000, move: true);
+        Assert.Equal((1914, 300), m.CursorMoved((2470, 2222), 2000).Target);
+        Assert.True(Hook(m, (1930, 300), (1914, 300), 2010).Block);
+    }
+
+    [Fact]
+    public void KeepOff_ATouchHandledByTheWindowItselfIsUndoneAtOnce()
+    {
+        var m = new CursorGuardMachine(SingleKiosk(keepOff: true));
+        m.Start((960, 600));
+        Assert.Equal((960, 600), m.CursorMoved((2470, 2222), 1000).Target);
+    }
+
+    [Fact]
+    public void KeepOff_APenMoveIsStillBlocked()
+    {
+        var m = new CursorGuardMachine(SingleKiosk(keepOff: true));
+        m.Start((960, 600));
+        Assert.True(Hook(m, (2470, 2222), (960, 600), 1000, touchSignature: true).Block);
+    }
+
+    [Fact]
+    public void KeepOffOff_ATouchTurnedIntoMouseInputIsJudgedAsBefore()
+    {
+        var m = new CursorGuardMachine(SingleKiosk());
+        m.Start((960, 600));
+        Assert.False(TouchHook(m, (2470, 2222), (960, 600), 1000, move: true).Block);
+        Assert.Equal((2470, 2222), m.LastMousePt);
+        Assert.Equal(GuardEventKind.None, m.CursorMoved((2470, 2222), 1001).Kind);
     }
 
     [Fact]

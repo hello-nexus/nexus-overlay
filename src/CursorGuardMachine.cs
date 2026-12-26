@@ -14,6 +14,9 @@ internal interface ICursorGuardWorld
 
     bool OnKeepOffPanel((int X, int Y) p);
 
+    /// <summary>A mouse button is held right now, by the mouse or by a touch Windows turned into one.</summary>
+    bool MouseButtonDown { get; }
+
     /// <summary>One cheap query: the monitor at the point right now is the cached one with this rect.</summary>
     bool MonitorStillAt((int X, int Y) p, (int Left, int Top, int Right, int Bottom) cachedRect);
 
@@ -29,7 +32,7 @@ internal readonly record struct GuardHookResult(bool Block, int AcceptedSlidePx)
     public bool EntryAccepted => AcceptedSlidePx >= 0;
 }
 
-internal enum GuardEventKind { None, EntryAccepted, MoveCursor, HoldStranded }
+internal enum GuardEventKind { None, EntryAccepted, MoveCursor, HoldStranded, WaitForTouch }
 
 /// <summary>Outcome of one cursor-move event: what the Win32 side must do and log.</summary>
 internal readonly record struct GuardEventResult(
@@ -52,6 +55,12 @@ internal sealed class CursorGuardMachine
     // The tracker is already consumed when the cursor-move callback snaps the
     // cursor back, so a rejection the hook made is kept for its log reason.
     private long _hookRejectedAtMs = long.MinValue / 2;
+    // A touch that Windows turned into mouse input is using the cursor on a kept-off panel.
+    private bool _touchUsesCursor;
+    private long _touchAtMs;
+
+    /// <summary>How long after such input the cursor may go back; its move and its button arrive as separate events.</summary>
+    public const long TouchSettleMs = 100;
 
     public CursorGuardMachine(ICursorGuardWorld world) => _world = world;
 
@@ -71,6 +80,7 @@ internal sealed class CursorGuardMachine
         _lastMousePt = cursor;
         _mouseOnKiosk = InKiosk(cursor);
         _strandedFrom = null;
+        _touchUsesCursor = false;
     }
 
     /// <summary>
@@ -85,9 +95,19 @@ internal sealed class CursorGuardMachine
 
     /// <param name="isWmMouseMove">The event is a WM_MOUSEMOVE, whoever produced it.</param>
     /// <param name="isUntaggedMouseMove">A WM_MOUSEMOVE without the touch or pen signature.</param>
+    /// <param name="isTouch">Any mouse event Windows made out of a touch, for a window that only handles the mouse.</param>
     public GuardHookResult Hook((int X, int Y) raw, (int X, int Y) cursor, bool isWmMouseMove, bool isUntaggedMouseMove,
-        long nowMs)
+        long nowMs, bool isTouch = false)
     {
+        // The setting is about the mouse. Blocking this move leaves the cursor where it was, and the tap's
+        // click then lands there instead of on the panel. It says nothing about where the mouse is.
+        if (isTouch && _world.OnKeepOffPanel(raw))
+        {
+            _touchUsesCursor = true;
+            _touchAtMs = nowMs;
+            return new GuardHookResult(false, GuardHookResult.NoEntry);
+        }
+
         var monitors = _world.Monitors;
         var pt = CursorGuardGeometry.ClampToCursorMonitor(raw, cursor, monitors);
         var ptOnKiosk = InKiosk(pt);
@@ -131,6 +151,13 @@ internal sealed class CursorGuardMachine
     public GuardEventResult CursorMoved((int X, int Y) cursor, long nowMs)
     {
         var keepOff = _world.OnKeepOffPanel(cursor);
+        if (keepOff && _touchUsesCursor)
+        {
+            // Moving the cursor away before the button is released would release it on another monitor.
+            if (nowMs - _touchAtMs < TouchSettleMs || _world.MouseButtonDown)
+                return new GuardEventResult(GuardEventKind.WaitForTouch);
+            _touchUsesCursor = false;
+        }
         var entry = MouseEntryVerdict.None;
         var slidePx = 0;
         if (!keepOff && _mouseEntry.Armed && InKiosk(cursor))
