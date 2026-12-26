@@ -6,102 +6,108 @@ namespace Nexus.Overlay.Tests;
 public class PanelUnmaximizedWindowsTests
 {
     private const uint Pid = 7;
+    private const long Moved = 50_000;
     private static readonly IntPtr Window = 0x1234;
-    private static readonly KioskBounds.Box Rect = new(100, 100, 900, 700);
+    private static readonly PanelUnmaximizedWindows.State Active =
+        new(Pid, IsActive: true, IsMinimized: false, IsOnPanel: false, ButtonHeld: false);
 
-    private static PanelUnmaximizedWindows AfterReturn()
+    private static PanelUnmaximizedWindows AfterReturn(long at = Moved)
     {
         var windows = new PanelUnmaximizedWindows();
-        windows.Remember(Window, Pid, Rect);
+        windows.Remember(Window, Pid, at);
         return windows;
     }
 
-    private static bool Foreground(
-        PanelUnmaximizedWindows windows, uint pid = Pid, KioskBounds.Box? rect = null,
-        bool isActive = true, bool isMinimized = false, bool isOnPanel = false)
-        => windows.TakeForMaximize(Window, pid, rect ?? Rect, isActive, isMinimized, isOnPanel);
+    private static void AssertRefusedOnce(PanelUnmaximizedWindows windows, long now, PanelUnmaximizedWindows.State state, string reason)
+    {
+        Assert.False(windows.TakeForMaximize(Window, now, state, out var refused));
+        Assert.Equal(reason, refused);
+        Assert.False(windows.TakeForMaximize(Window, now, Active, out refused));
+        Assert.Null(refused);
+    }
 
-    [Fact]
-    public void ReturnThenForeground_MaximizesOnce()
+    // The size is not an input: an app that resizes itself for another display
+    // scale is still maximized.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1000)]
+    [InlineData(2000)]
+    public void ForegroundWithinTwoSeconds_MaximizesOnce(long later)
     {
         var windows = AfterReturn();
-        Assert.True(Foreground(windows));
-        Assert.False(Foreground(windows));
+        Assert.True(windows.TakeForMaximize(Window, Moved + later, Active, out var refused));
+        Assert.Null(refused);
+        Assert.False(windows.TakeForMaximize(Window, Moved + later, Active, out _));
         Assert.Equal(0, windows.Count);
     }
 
+    [Theory]
+    [InlineData(2001)]
+    [InlineData(3_600_000)]
+    [InlineData((1L << 32) + 10)]
+    public void ForegroundLater_IsRefusedAndForgotten(long later)
+        => AssertRefusedOnce(AfterReturn(), Moved + later, Active, "expired");
+
+    [Theory]
+    [InlineData((long)int.MaxValue)]
+    [InlineData((long)uint.MaxValue)]
+    public void The32BitTickLimits_ChangeNothing(long limit)
+    {
+        Assert.True(AfterReturn(limit - 500).TakeForMaximize(Window, limit + 500, Active, out _));
+        AssertRefusedOnce(AfterReturn(limit - 500), limit + 1501, Active, "expired");
+    }
+
     [Fact]
-    public void ForegroundWithoutAReturn_DoesNothing()
-        => Assert.False(Foreground(new PanelUnmaximizedWindows()));
+    public void OtherConditions_AreRefusedAndForgotten()
+    {
+        AssertRefusedOnce(AfterReturn(), Moved, Active with { Pid = Pid + 1 }, "other-process");
+        AssertRefusedOnce(AfterReturn(), Moved, Active with { IsActive = false }, "inactive");
+        AssertRefusedOnce(AfterReturn(), Moved, Active with { IsMinimized = true }, "minimized");
+        AssertRefusedOnce(AfterReturn(), Moved, Active with { IsOnPanel = true }, "on-panel");
+        AssertRefusedOnce(AfterReturn(), Moved, Active with { ButtonHeld = true }, "button-held");
+    }
+
+    [Fact]
+    public void ForegroundWithoutAReturn_DoesNothingAndGivesNoReason()
+    {
+        Assert.False(new PanelUnmaximizedWindows().TakeForMaximize(Window, Moved, Active, out var refused));
+        Assert.Null(refused);
+    }
 
     [Fact]
     public void AnotherWindowsForeground_KeepsTheEntry()
     {
         var windows = AfterReturn();
-        Assert.False(windows.TakeForMaximize(0x9999, Pid, Rect, isActive: true, isMinimized: false, isOnPanel: false));
-        Assert.True(Foreground(windows));
+        Assert.False(windows.TakeForMaximize(0x9999, Moved, Active, out var refused));
+        Assert.Null(refused);
+        Assert.True(windows.TakeForMaximize(Window, Moved, Active, out _));
     }
 
     [Fact]
-    public void MovedOrResizedInBetween_IsLeftAndForgotten()
-    {
-        foreach (var rect in new KioskBounds.Box[] { new(101, 100, 901, 700), new(100, 100, 901, 700), new(100, 100, 900, 701) })
-        {
-            var windows = AfterReturn();
-            Assert.False(Foreground(windows, rect: rect));
-            Assert.False(Foreground(windows));
-        }
-    }
-
-    [Fact]
-    public void MoveEndInBetween_Forgets_EvenAtTheSamePlace()
+    public void MoveOrResizeEnd_Forgets()
     {
         var windows = AfterReturn();
         windows.Forget(Window);
-        Assert.False(Foreground(windows));
+        Assert.False(windows.TakeForMaximize(Window, Moved, Active, out var refused));
+        Assert.Null(refused);
     }
 
     [Fact]
-    public void ReusedHandle_IsLeftAndForgotten()
+    public void ReturningAgain_StartsTheTimeAgain()
     {
         var windows = AfterReturn();
-        Assert.False(Foreground(windows, pid: Pid + 1));
-        Assert.False(Foreground(windows));
-    }
-
-    [Fact]
-    public void InactiveMinimizedOrBackOnThePanel_IsLeftAndForgotten()
-    {
-        var windows = AfterReturn();
-        Assert.False(Foreground(windows, isActive: false));
-        Assert.False(Foreground(windows));
-
-        windows = AfterReturn();
-        Assert.False(Foreground(windows, isMinimized: true));
-        Assert.False(Foreground(windows));
-
-        windows = AfterReturn();
-        Assert.False(Foreground(windows, isOnPanel: true));
-        Assert.False(Foreground(windows));
-    }
-
-    [Fact]
-    public void ReturningAgain_ReplacesTheEntry()
-    {
-        var windows = AfterReturn();
-        var later = new KioskBounds.Box(0, 0, 800, 600);
-        windows.Remember(Window, Pid, later);
+        windows.Remember(Window, Pid, Moved + 5000);
         Assert.Equal(1, windows.Count);
-        Assert.True(Foreground(windows, rect: later));
+        Assert.True(windows.TakeForMaximize(Window, Moved + 6000, Active, out _));
     }
 
     [Fact]
     public void Memory_IsBoundedAndDropsTheOldest()
     {
         var windows = AfterReturn();
-        for (var i = 1; i <= PanelUnmaximizedWindows.Capacity; i++) windows.Remember(0x9000 + i, Pid, Rect);
+        for (var i = 1; i <= PanelUnmaximizedWindows.Capacity; i++) windows.Remember(0x9000 + i, Pid, Moved);
         Assert.Equal(PanelUnmaximizedWindows.Capacity, windows.Count);
-        Assert.False(Foreground(windows));
+        Assert.False(windows.TakeForMaximize(Window, Moved, Active, out _));
         windows.Clear();
         Assert.Equal(0, windows.Count);
     }

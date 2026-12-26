@@ -315,12 +315,16 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     {
         if (_leftUnmaximized.Count == 0) return;
         Native.GetWindowThreadProcessId(hwnd, out var pid);
-        Native.GetWindowRect(hwnd, out var r);
-        if (!_leftUnmaximized.TakeForMaximize(hwnd, pid, ToBox(r),
-                isActive: Native.GetForegroundWindow() == hwnd,
-                isMinimized: Native.IsIconic(hwnd),
-                isOnPanel: PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(hwnd), _panel.Bounds)))
+        var state = new PanelUnmaximizedWindows.State(pid,
+            IsActive: Native.GetForegroundWindow() == hwnd,
+            IsMinimized: Native.IsIconic(hwnd),
+            IsOnPanel: PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(hwnd), _panel.Bounds),
+            ButtonHeld: Native.GetAsyncKeyState(Native.VK_LBUTTON) < 0 || Native.GetAsyncKeyState(Native.VK_RBUTTON) < 0);
+        if (!_leftUnmaximized.TakeForMaximize(hwnd, Environment.TickCount64, state, out var refused))
+        {
+            if (refused is not null) Log.Info($"panel-guard not maximized again hwnd=0x{hwnd:X} reason={refused}");
             return;
+        }
         Native.ShowWindow(hwnd, Native.SW_SHOWMAXIMIZED);
         Log.Info($"panel-guard maximized again hwnd=0x{hwnd:X} trigger={Trigger.Foreground}");
     }
@@ -365,7 +369,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         var shellSurface = PanelExplorerRule.IsShellSurface(process, windowClass);
         if (stillHidden is not null)
         {
-            if (!shellSurface && _loggedStillHidden.Add((trigger, stillHidden)))
+            if (!shellSurface && MayMove(hwnd, trigger, windowClass) && _loggedStillHidden.Add((trigger, stillHidden)))
                 Log.Info($"panel-guard skipped trigger={trigger} still={stillHidden} class={windowClass} proc={process ?? "?"}; further ones are not logged");
             return false;
         }
@@ -426,8 +430,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             if (wasMaximized)
             {
                 Native.GetWindowThreadProcessId(hwnd, out var pid);
-                Native.GetWindowRect(hwnd, out var placed);
-                _leftUnmaximized.Remember(hwnd, pid, ToBox(placed));
+                _leftUnmaximized.Remember(hwnd, pid, Environment.TickCount64);
             }
             Log.Info($"panel-guard relocated hwnd=0x{hwnd:X} -> {left},{top} trigger={trigger} {source}");
         }
