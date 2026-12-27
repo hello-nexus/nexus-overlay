@@ -3,7 +3,7 @@ using System;
 namespace Nexus.Overlay;
 
 /// <summary>What made <see cref="PanelMonitorGuard"/> look at a window. The names appear in the log.</summary>
-internal enum PanelGuardTrigger { Start, Show, Foreground, MoveEnd, Unlock, DisplayChange, MinimizeEnd, Uncloaked }
+internal enum PanelGuardTrigger { Start, Show, Foreground, MoveEnd, Unlock, DisplayChange, MinimizeEnd, Uncloaked, Cloaked }
 
 /// <summary>
 /// Which windows <see cref="PanelMonitorGuard"/> leaves on the panel. No Win32

@@ -23,6 +23,9 @@ namespace Nexus.Overlay;
 /// high-frequency
 /// <c>EVENT_OBJECT_LOCATIONCHANGE</c>: acting on location-change would yank a
 /// window out from under the cursor mid-drag and spin the CPU.
+///
+/// A window that was on the panel when the user switched to another virtual
+/// desktop stays there when it comes back; see <see cref="PanelSwitchedAwayWindows"/>.
 /// </summary>
 internal sealed unsafe class PanelMonitorGuard : IDisposable
 {
@@ -52,7 +55,13 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     // per trigger and reason per run.
     private static readonly HashSet<(Trigger, string)> _loggedStillHidden = new();
 
+    // Processes already logged as left on the panel after a desktop switch.
+    private static readonly HashSet<string> _loggedDesktopSwitch = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly PanelUnmaximizedWindows _leftUnmaximized = new();
+    private readonly PanelSwitchedAwayWindows _switchedAway = new();
+    private readonly VirtualDesktopQuery _desktops = new();
+    private readonly SynchronizationContext? _loop = SynchronizationContext.Current;
     private readonly IntPtr _kioskHwnd;
     // Bounds, not the HMONITOR: Windows issues a new handle when displays sleep
     // or re-enumerate, and a stored one then silently matches nothing.
@@ -62,7 +71,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     private IntPtr _hookSystem;
     private IntPtr _hookObject;
     private IntPtr _hookMinimizeEnd;
-    private IntPtr _hookUncloaked;
+    private IntPtr _hookCloak;
     private bool _disposed;
 
     private PanelMonitorGuard(IntPtr kioskHwnd, PanelGuardGeometry.GuardedPanel panel)
@@ -199,7 +208,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // One hook spans the SYSTEM band (foreground .. move/size-end), a
         // second covers OBJECT_SHOW. The in-between IDs
         // (menu/capture/move-start) are delivered but ignored. MINIMIZEEND and
-        // UNCLOAKED get their own hooks, so no other IDs arrive with them.
+        // CLOAKED..UNCLOAKED get their own hooks, so no other IDs arrive with them.
         _hookSystem = Native.SetWinEventHook(
             Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_MOVESIZEEND,
             IntPtr.Zero, &OnWinEvent, 0, 0, flags);
@@ -210,11 +219,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         _hookMinimizeEnd = Native.SetWinEventHook(
             Native.EVENT_SYSTEM_MINIMIZEEND, Native.EVENT_SYSTEM_MINIMIZEEND,
             IntPtr.Zero, &OnWinEvent, 0, 0, flags);
-        _hookUncloaked = Native.SetWinEventHook(
-            Native.EVENT_OBJECT_UNCLOAKED, Native.EVENT_OBJECT_UNCLOAKED,
+        _hookCloak = Native.SetWinEventHook(
+            Native.EVENT_OBJECT_CLOAKED, Native.EVENT_OBJECT_UNCLOAKED,
             IntPtr.Zero, &OnWinEvent, 0, 0, flags);
-        if (_hookMinimizeEnd == IntPtr.Zero || _hookUncloaked == IntPtr.Zero)
-            Log.Warn($"panel-guard hook missing minimizeEnd=0x{_hookMinimizeEnd:X} uncloaked=0x{_hookUncloaked:X}");
+        if (_hookMinimizeEnd == IntPtr.Zero || _hookCloak == IntPtr.Zero)
+            Log.Warn($"panel-guard hook missing minimizeEnd=0x{_hookMinimizeEnd:X} cloak=0x{_hookCloak:X}");
     }
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
@@ -234,6 +243,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
             case Native.EVENT_OBJECT_SHOW: trigger = Trigger.Show; break;
             case Native.EVENT_SYSTEM_MINIMIZEEND: trigger = Trigger.MinimizeEnd; break;
             case Native.EVENT_OBJECT_UNCLOAKED: trigger = Trigger.Uncloaked; break;
+            case Native.EVENT_OBJECT_CLOAKED: trigger = Trigger.Cloaked; break;
             default: return;
         }
 
@@ -241,7 +251,11 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { g.EvaluateAndEvict(hwnd, trigger); }
+            try
+            {
+                if (trigger == Trigger.Cloaked) g.AskIfSwitchedAway(hwnd);
+                else g.EvaluateAndEvict(hwnd, trigger, g.StaysAfterSwitch(hwnd, trigger, eventTime));
+            }
             catch (Exception ex) { Log.Error($"panel-guard OnWinEvent: {ex.Message}"); }
         }
     }
@@ -271,13 +285,59 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         {
             var g = kv.Value;
             if (g._disposed) continue;
-            try { if (g.EvaluateAndEvict(hwnd, pass->Trigger)) pass->Relocated++; }
+            try
+            {
+                if (pass->Trigger == Trigger.Start) g.AskIfSwitchedAway(hwnd);
+                if (g.EvaluateAndEvict(hwnd, pass->Trigger)) pass->Relocated++;
+            }
             catch (Exception ex) { Log.Error($"panel-guard sweep: {ex.Message}"); }
         }
         return 1; // TRUE - continue enumeration
     }
 
-    private bool EvaluateAndEvict(IntPtr hwnd, Trigger trigger)
+    // Only queues the question: a COM call inside a WinEvent callback lets the
+    // next events in before this one is done.
+    private void AskIfSwitchedAway(IntPtr hwnd)
+    {
+        if (_loop is null || hwnd == _kioskHwnd || Native.GetAncestor(hwnd, Native.GA_ROOT) != hwnd) return;
+        if (!PanelGuardGeometry.IsOnPanel(MonitorBoundsOf(hwnd), _panel.Bounds)) return;
+        if (!ShouldEvict(hwnd, Trigger.Cloaked, out var windowClass, out _)) return;
+        if (!MayMove(hwnd, Trigger.Uncloaked, windowClass)) return;
+        _switchedAway.Prune(OwnerOf);
+        _switchedAway.Ask(hwnd, OwnerOf(hwnd));
+        _loop.Post(static guard => ((PanelMonitorGuard)guard!).AnswerQuestions(), this);
+    }
+
+    private void AnswerQuestions()
+    {
+        while (!_disposed && _switchedAway.NextQuestion() is { } question)
+        {
+            var onCurrent = _desktops.IsOnCurrentDesktop(question.Hwnd);
+            _switchedAway.Answer(question, onCurrent, OwnerOf(question.Hwnd));
+        }
+    }
+
+    // Whether this event is part of a window's return from another desktop.
+    // Bound to a window that sat on the panel before the switch, so it cannot
+    // keep an opening app there: a window that is shown anew is forgotten.
+    private bool StaysAfterSwitch(IntPtr hwnd, Trigger trigger, uint eventTime)
+    {
+        if (_switchedAway.Count == 0) return false;
+        var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
+        if (root == IntPtr.Zero) root = hwnd;
+        if (trigger == Trigger.Uncloaked)
+            return root == hwnd && _switchedAway.TakeReturn(root, OwnerOf(root), eventTime);
+        if (trigger == Trigger.Foreground || (trigger == Trigger.Show && root != hwnd))
+            return _switchedAway.IsReturning(root, OwnerOf(root), eventTime);
+        _switchedAway.Forget(root);
+        return false;
+    }
+
+    // 0 for a window that no longer exists.
+    private static uint OwnerOf(IntPtr hwnd)
+        => Native.GetWindowThreadProcessId(hwnd, out var pid) == 0 ? 0 : pid;
+
+    private bool EvaluateAndEvict(IntPtr hwnd, Trigger trigger, bool staysAfterSwitch = false)
     {
         if (_sessionLocked) return false;
         var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
@@ -294,6 +354,12 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (!PanelGuardGeometry.IsOnPanel(windowMonitor, _panel.Bounds)) return false;
         if (!ShouldEvict(root, trigger, out var windowClass, out var process)) return false;
         if (!MayMove(root, trigger, windowClass)) return false;
+        if (staysAfterSwitch)
+        {
+            if (_loggedDesktopSwitch.Add(process ?? "?"))
+                Log.Info($"panel-guard left in place after a desktop switch trigger={trigger} class={windowClass} proc={process ?? "?"}; further ones are not logged");
+            return false;
+        }
         // Last: this enumerates every display.
         if (FindTarget(windowMonitor) is not { } work) return false;
         Relocate(root, work, trigger, $"class={windowClass} proc={process ?? "?"}");
@@ -349,7 +415,12 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         // desktop) - relocating an invisible window is wrong and pointless.
         if (Native.DwmGetWindowAttribute(hwnd, Native.DWMWA_CLOAKED, out var cloaked, sizeof(int)) == 0 && cloaked != 0)
             stillHidden ??= "cloaked";
-        if (stillHidden is not null && !PanelGuardRules.IsReturn(trigger)) return false;
+        // Asked about while cloaked; a minimized window keeps its own rule.
+        if (trigger == Trigger.Cloaked)
+        {
+            if (stillHidden != "cloaked") return false;
+        }
+        else if (stillHidden is not null && !PanelGuardRules.IsReturn(trigger)) return false;
 
         Span<char> cls = stackalloc char[64];
         int n;
@@ -367,6 +438,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         process = ProcessName(pid);
         if (PanelGuardRules.IsLockScreenProcess(process)) return false;
         var shellSurface = PanelExplorerRule.IsShellSurface(process, windowClass);
+        if (trigger == Trigger.Cloaked) return !shellSurface;
         if (stillHidden is not null)
         {
             if (!shellSurface && MayMove(hwnd, trigger, windowClass) && _loggedStillHidden.Add((trigger, stillHidden)))
@@ -445,8 +517,10 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         if (_hookSystem != IntPtr.Zero) { Native.UnhookWinEvent(_hookSystem); _hookSystem = IntPtr.Zero; }
         if (_hookObject != IntPtr.Zero) { Native.UnhookWinEvent(_hookObject); _hookObject = IntPtr.Zero; }
         if (_hookMinimizeEnd != IntPtr.Zero) { Native.UnhookWinEvent(_hookMinimizeEnd); _hookMinimizeEnd = IntPtr.Zero; }
-        if (_hookUncloaked != IntPtr.Zero) { Native.UnhookWinEvent(_hookUncloaked); _hookUncloaked = IntPtr.Zero; }
+        if (_hookCloak != IntPtr.Zero) { Native.UnhookWinEvent(_hookCloak); _hookCloak = IntPtr.Zero; }
         _leftUnmaximized.Clear();
+        _switchedAway.Clear();
+        _desktops.Dispose();
         _active.TryRemove(_guardId, out _);
         Log.Info("panel-guard disposed");
     }
