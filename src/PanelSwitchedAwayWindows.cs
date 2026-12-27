@@ -14,8 +14,7 @@ internal sealed class PanelSwitchedAwayWindows
 {
     public const int Capacity = 32;
 
-    /// <summary>The foreground event of the window Windows activates, and the
-    /// child shows of a packaged app, follow the return within this time.</summary>
+    /// <summary>How long after its return a window is still coming back.</summary>
     public const int ReturnMs = 1000;
 
     private enum State { Asked, Asking, Away, Back }
@@ -65,9 +64,30 @@ internal sealed class PanelSwitchedAwayWindows
         else _windows.RemoveAt(i);
     }
 
-    /// <summary>Whether to leave the window where it is on its uncloak event.</summary>
+    /// <summary>
+    /// Whether to leave the window where it is on this event. Only its own
+    /// uncloak uses up the mark. Its activation and the events of a packaged
+    /// app's inner window can come before or after that. Any other event means
+    /// the window is no longer just coming back, so it is forgotten.
+    /// </summary>
+    /// <param name="isChild">The event came from a window inside this one.</param>
     /// <param name="at">Event time: 32-bit milliseconds, which wrap.</param>
-    public bool TakeReturn(IntPtr hwnd, uint pid, uint at)
+    public bool Stays(PanelGuardTrigger trigger, IntPtr hwnd, bool isChild, uint pid, uint at)
+    {
+        switch (trigger)
+        {
+            case PanelGuardTrigger.Uncloaked when !isChild:
+                return TakeReturn(hwnd, pid, at);
+            case PanelGuardTrigger.Foreground:
+            case PanelGuardTrigger.Show or PanelGuardTrigger.Uncloaked when isChild:
+                return IsReturning(hwnd, pid, at);
+            default:
+                Forget(hwnd);
+                return false;
+        }
+    }
+
+    private bool TakeReturn(IntPtr hwnd, uint pid, uint at)
     {
         var i = _windows.FindIndex(w => w.Hwnd == hwnd);
         if (i < 0) return false;
@@ -82,13 +102,13 @@ internal sealed class PanelSwitchedAwayWindows
         return true;
     }
 
-    /// <summary>Whether an event still belongs to the window's return.</summary>
-    public bool IsReturning(IntPtr hwnd, uint pid, uint at)
+    private bool IsReturning(IntPtr hwnd, uint pid, uint at)
     {
-        var i = _windows.FindIndex(w => w.Hwnd == hwnd && w.State == State.Back);
+        var i = _windows.FindIndex(w => w.Hwnd == hwnd && w.State is State.Away or State.Back);
         if (i < 0) return false;
-        var since = unchecked((int)(at - _windows[i].BackAt));
-        if (_windows[i].Pid == pid && since is >= -ReturnMs and <= ReturnMs) return true;
+        var window = _windows[i];
+        var since = unchecked((int)(at - window.BackAt));
+        if (window.Pid == pid && (window.State == State.Away || since is >= -ReturnMs and <= ReturnMs)) return true;
         _windows.RemoveAt(i);
         return false;
     }

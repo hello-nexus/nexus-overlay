@@ -317,20 +317,12 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
         }
     }
 
-    // Whether this event is part of a window's return from another desktop.
-    // Bound to a window that sat on the panel before the switch, so it cannot
-    // keep an opening app there: a window that is shown anew is forgotten.
     private bool StaysAfterSwitch(IntPtr hwnd, Trigger trigger, uint eventTime)
     {
         if (_switchedAway.Count == 0) return false;
         var root = Native.GetAncestor(hwnd, Native.GA_ROOT);
         if (root == IntPtr.Zero) root = hwnd;
-        if (trigger == Trigger.Uncloaked)
-            return root == hwnd && _switchedAway.TakeReturn(root, OwnerOf(root), eventTime);
-        if (trigger == Trigger.Foreground || (trigger == Trigger.Show && root != hwnd))
-            return _switchedAway.IsReturning(root, OwnerOf(root), eventTime);
-        _switchedAway.Forget(root);
-        return false;
+        return _switchedAway.Stays(trigger, root, isChild: root != hwnd, OwnerOf(root), eventTime);
     }
 
     // 0 for a window that no longer exists.
