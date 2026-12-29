@@ -100,6 +100,15 @@ internal static class DisplayIdentity
         return SanitizeId(stable);
     }
 
+    /// <summary>
+    /// False for the fallbacks built from \\.\DISPLAYn (or from nothing).
+    /// Windows renumbers those, so they do not say which monitor this is.
+    /// </summary>
+    public static bool IsHardwareId(string id)
+        => !string.IsNullOrEmpty(id)
+            && !id.StartsWith(@"\\.\", StringComparison.Ordinal)
+            && !id.StartsWith("display", StringComparison.Ordinal);
+
     private static string SanitizeId(string raw)
     {
         if (string.IsNullOrEmpty(raw)) return raw;

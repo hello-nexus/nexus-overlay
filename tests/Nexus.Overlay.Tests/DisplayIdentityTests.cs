@@ -42,6 +42,17 @@ public class DisplayIdentityTests
         Assert.DoesNotContain('#', id);
     }
 
+    [Theory]
+    [InlineData("RTK409A-5-3e35ac4-0-UID4353", true)]
+    [InlineData("MONITOR-RTK409A--4d36e96e-e325-11ce-bfc1-08002be10318--0001", true)]
+    [InlineData("Default_Monitor-5-abc-0-UID1", true)]
+    [InlineData("", false)]
+    [InlineData(@"\\.\DISPLAY1", false)]
+    [InlineData("display1", false)]
+    [InlineData("display-unknown", false)]
+    public void IsHardwareId_rejects_adapter_name_fallbacks(string id, bool expected)
+        => Assert.Equal(expected, DisplayIdentity.IsHardwareId(id));
+
     private const uint Active = DisplayIdentity.DISPLAY_DEVICE_ACTIVE;
     private const uint Attached = 0x2; // DISPLAY_DEVICE_ATTACHED, not sufficient on its own
 

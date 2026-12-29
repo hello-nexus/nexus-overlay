@@ -92,6 +92,10 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     // this array instead of enumerating _instances.
     private static Native.RECT[] _kioskRects = Array.Empty<Native.RECT>();
     private static int _nextInstanceId;
+    // Explorer raises Shell_SecondaryTrayWnd above a WS_EX_NOACTIVATE topmost
+    // kiosk when the main taskbar is used; re-asserting topmost on foreground
+    // changes covers it again without hiding shell windows.
+    private static IntPtr _foregroundHook;
 
     /// <summary>Snapshot of every open kiosk's monitor rect.</summary>
     internal static Native.RECT[] KioskRects => _kioskRects;
@@ -139,6 +143,9 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// </summary>
     public Action? PrimaryPromoted;
 
+    /// <summary>Fires after each WM_DISPLAYCHANGE, once the kiosk has promoted or refit.</summary>
+    public Action? DisplayChanged;
+
     /// <summary>
     /// This kiosk is showing nothing usable and only a recreate recovers it:
     /// its renderer died, or it never confirmed a first paint. The deadline
@@ -164,7 +171,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private readonly bool _refitOnDisplayChange;
     // EDID-stable id of the display this kiosk hosts; the key WM_DISPLAYCHANGE
     // re-resolves the monitor by. Same value MonitorKioskManager keys on.
-    private readonly string _stableDisplayId;
+    private string _stableDisplayId;
     private IntPtr _env;
     private IntPtr _envOptions;
     private IntPtr _envCreatedHandler;
@@ -201,10 +208,13 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
     /// <param name="refitOnDisplayChange">Refit this kiosk to its own display's
     /// fresh bounds directly from WM_DISPLAYCHANGE, ahead of the owner's
-    /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes.</param>
+    /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes
+    /// while it is not on the primary display.</param>
+    /// <param name="stableDisplayId">The id the owner already matched this
+    /// monitor by; a second lookup here could briefly return a fallback id.</param>
     public PanelKioskWindow(MonitorInfo monitor, string navigationUrl, bool guardMonitor,
         bool refitOnDisplayChange = false, bool seeThrough = false, bool compatibilityRendering = false,
-        bool topmost = true, bool clickThrough = false, bool isPrimary = false)
+        bool topmost = true, bool clickThrough = false, bool isPrimary = false, string? stableDisplayId = null)
     {
         _seeThrough = seeThrough;
         _isPrimary = isPrimary;
@@ -218,7 +228,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         var refreshHz = Native.GetDisplayRefreshHz(monitor.DeviceName);
         _navigationUrl = refreshHz > 0 ? $"{navigationUrl}&displayHz={refreshHz}" : navigationUrl;
         _refitOnDisplayChange = refitOnDisplayChange;
-        _stableDisplayId = DisplayIdentity.ResolveStableId(monitor.DeviceName);
+        _stableDisplayId = stableDisplayId ?? DisplayIdentity.ResolveStableId(monitor.DeviceName);
 
         // Suppress the cursor-warp-on-touch for this monitor while the kiosk
         // is open; balanced in Dispose (also via the ctor's catch path).
@@ -273,6 +283,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             // or non-topmost one would show it. Never on the primary display.
             if (!_isPrimary && (seeThrough || !topmost)) _taskbarGuard = PanelTaskbarGuard.Start(Hwnd);
             if (!topmost) ApplyZOrder();
+            SyncForegroundHook();
             StartWebView2Init();
 
             // When reserveMonitor is on, guard the panel monitor: relocate any
@@ -334,6 +345,27 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Device names of the displays under every live kiosk on a non-primary
+    /// display, whatever its guard, topmost or backdrop settings. Read from the
+    /// window now: the kiosk's cached monitor can predate a renumbering.
+    /// </summary>
+    public static HashSet<string> PanelDevices()
+    {
+        var devices = new HashSet<string>();
+        foreach (var kv in _instances)
+        {
+            var k = kv.Value;
+            if (k._disposed || k._isPrimary || k.Hwnd == IntPtr.Zero) continue;
+            var info = new Native.MonitorInfoNative { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Native.MonitorInfoNative>() };
+            if (Native.GetMonitorInfoW(Native.MonitorFromWindow(k.Hwnd, Native.MONITOR_DEFAULTTONEAREST), ref info))
+            {
+                devices.Add(info.szDevice);
+            }
+        }
+        return devices;
+    }
+
     private static void SnapshotKioskRects()
     {
         var rects = new List<Native.RECT>();
@@ -376,7 +408,59 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             }
         }
         ApplyZOrder();
-        if (changed) Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        if (changed)
+        {
+            SyncForegroundHook();
+            Log.Info($"panel-kiosk topmost={topmost} hwnd=0x{Hwnd:X}");
+        }
+    }
+
+    private bool NeedsForegroundTopmostReassert
+        => !_disposed && Hwnd != IntPtr.Zero && !_isPrimary && !_seeThrough && _input.Topmost;
+
+    private static void SyncForegroundHook()
+    {
+        var needed = false;
+        foreach (var kv in _instances)
+        {
+            if (kv.Value.NeedsForegroundTopmostReassert) { needed = true; break; }
+        }
+        if (needed && _foregroundHook == IntPtr.Zero)
+        {
+            _foregroundHook = Native.SetWinEventHook(
+                Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND,
+                IntPtr.Zero, &OnForegroundChanged, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+            if (_foregroundHook != IntPtr.Zero)
+                Log.Info($"panel-kiosk foreground topmost hook installed hook=0x{_foregroundHook:X}");
+            else
+                Log.Warn("panel-kiosk foreground topmost hook install failed");
+        }
+        else if (!needed && _foregroundHook != IntPtr.Zero)
+        {
+            Native.UnhookWinEvent(_foregroundHook);
+            Log.Info($"panel-kiosk foreground topmost hook removed hook=0x{_foregroundHook:X}");
+            _foregroundHook = IntPtr.Zero;
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static void OnForegroundChanged(
+        IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint eventThread, uint eventTime)
+    {
+        if (ev != Native.EVENT_SYSTEM_FOREGROUND) return;
+        try
+        {
+            foreach (var kv in _instances)
+            {
+                var kiosk = kv.Value;
+                if (!kiosk.NeedsForegroundTopmostReassert) continue;
+                kiosk.ApplyZOrder();
+            }
+        }
+        catch
+        {
+            // Never let a managed exception unwind into native WinEvent frames under AOT.
+        }
     }
 
     private void ApplyZOrder()
@@ -566,13 +650,28 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_isPrimary) enabled = false;
         if (enabled)
         {
-            _monitorGuard ??= PanelMonitorGuard.Start(Hwnd, _monitor);
+            _monitorGuard ??= PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
         }
         else if (_monitorGuard is not null)
         {
             _monitorGuard.Dispose();
             _monitorGuard = null;
         }
+    }
+
+    /// <summary>
+    /// Adopt the display id the panel has now. Replugging the Y70 into another
+    /// port changes the id but not the bounds, and a guard holding the old id
+    /// would never move anything again.
+    /// </summary>
+    public void SyncDisplayId(MonitorInfo monitor)
+    {
+        var id = DisplayIdentity.ResolveStableId(monitor.DeviceName);
+        if (id == _stableDisplayId || !DisplayIdentity.IsHardwareId(id)) return;
+        _stableDisplayId = id;
+        if (_monitorGuard is null) return;
+        _monitorGuard.Dispose();
+        _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
     }
 
     /// <summary>
@@ -592,13 +691,12 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         _placed = b;
         Native.SetWindowPos(Hwnd, IntPtr.Zero, b.Left, b.Top, b.Width, b.Height,
             Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
-        // The guard resolved its HMONITOR and bounds from the window's old
-        // rect at Start; both are stale after the move. Restart it against
-        // the new rect (SetWindowPos above already placed the window there).
+        // The guard holds the panel bounds from Start, stale after the move;
+        // restart it against the new ones.
         if (_monitorGuard is not null)
         {
             _monitorGuard.Dispose();
-            _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor);
+            _monitorGuard = PanelMonitorGuard.Start(Hwnd, _monitor, _stableDisplayId);
         }
         _taskbarGuard?.Retarget(Hwnd);
         _frost?.Reposition(b.Left, b.Top);
@@ -615,7 +713,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// belongs to, and nearest-monitor would then move the kiosk onto that
     /// neighbour.
     /// </summary>
-    private void RefitToOwnDisplay()
+    private void RefitToOwnDisplay(bool refitWhenSecondary = true)
     {
         if (_disposed || Hwnd == IntPtr.Zero || string.IsNullOrEmpty(_stableDisplayId)) return;
         try
@@ -627,6 +725,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 // Primary-ness comes from the host's own monitor info, so a promotion
                 // takes effect even while the service is unreachable.
                 if (m.Primary && !_isPrimary) PromoteToPrimary();
+                if (!refitWhenSecondary && !_isPrimary) return;
                 if (SameBounds(TargetRect(m), _placed) && SameBounds(m.Bounds, _monitor.Bounds)) return;
                 Refit(m);
                 return;
@@ -638,6 +737,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private void PromoteToPrimary()
     {
         _isPrimary = true;
+        SyncForegroundHook();
         SetMonitorGuard(false);
         _taskbarGuard?.Dispose();
         _taskbarGuard = null;
@@ -667,13 +767,16 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 // that path is gated behind two service HTTP round-trips, and
                 // until it lands the window still spans its pre-rotation rect,
                 // leaving the uncovered part of the panel showing the desktop.
-                if (_refitOnDisplayChange) RefitToOwnDisplay();
+                // The Y70 kiosk promotes and refits here too: its owner's poll needs the service.
+                RefitToOwnDisplay(refitWhenSecondary: _refitOnDisplayChange);
                 if (_touchGuardHeld) TouchCursorGuard.OnDisplayChange();
+                try { DisplayChanged?.Invoke(); }
+                catch (Exception ex) { Log.Error($"panel-kiosk display-change callback: {ex.Message}"); }
                 return null;
 
             case Native.WM_SETTINGCHANGE:
                 // Taskbar move, resize or auto-hide changes the work area the primary kiosk fills.
-                if (_refitOnDisplayChange && _isPrimary && (long)wParam == Native.SPI_SETWORKAREA) RefitToOwnDisplay();
+                if (_isPrimary && (long)wParam == Native.SPI_SETWORKAREA) RefitToOwnDisplay();
                 return null;
 
             case Native.WM_SIZE:
@@ -1220,6 +1323,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (_disposed) return;
         _disposed = true;
         _instances.TryRemove(_instanceId, out _);
+        SyncForegroundHook();
         SnapshotKioskRects();
         if (_touchGuardHeld)
         {

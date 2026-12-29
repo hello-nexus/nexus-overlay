@@ -34,6 +34,23 @@ internal static class KioskPolicy
     }
 
     /// <summary>
+    /// The auto-detected Y70 kiosk: its global settings under the same
+    /// primary-display rules. As the only display it never stays on top, or it
+    /// covers every window Windows moved onto it.
+    /// </summary>
+    public static KioskTraits ResolveY70(OverlayState? state, bool monitorIsPrimary, bool onlyDisplay)
+    {
+        var t = Resolve(new DisplayAssignment
+        {
+            ReserveMonitor = state?.ReserveMonitor ?? true,
+            KeepCursorOff = state?.Y70KeepCursorOff ?? false,
+            Backdrop = state?.Y70Backdrop ?? "",
+            AlwaysOnTop = state?.PanelAlwaysOnTop ?? true,
+        }, monitorIsPrimary || onlyDisplay);
+        return onlyDisplay ? t with { Topmost = false } : t;
+    }
+
+    /// <summary>
     /// Traits baked into the window at creation (class background, WebView2
     /// default background, primary-only wiring) need a recreate; the rest is
     /// applied in place.

@@ -280,13 +280,21 @@ internal static class Program
         // Find() logs the scan result on change; no per-poll line needed here.
         if (target is null) return;
         DisarmIdleExitTimer();
-        var seeThrough = IsSeeThrough(_state?.Y70Backdrop);
-        var reserve = _state?.ReserveMonitor ?? true;
+        var traits = Y70Traits(_state, target);
+        var seeThrough = traits.SeeThrough;
+        var reserve = traits.Reserve;
         var compat = _state?.Y70CompatibilityRendering ?? false;
-        var topmost = _state?.PanelAlwaysOnTop ?? true;
+        var topmost = traits.Topmost;
         var url = PanelKioskUrl.For(ServiceOrigin, PanelDisplay.Surface, _pairedToken, seeThrough);
-        _panelKiosk = new PanelKioskWindow(target, url, reserve, seeThrough: seeThrough, compatibilityRendering: compat, topmost: topmost);
+        _panelKiosk = new PanelKioskWindow(target, url, reserve, seeThrough: seeThrough, compatibilityRendering: compat,
+            topmost: topmost, isPrimary: traits.IsPrimary);
         var created = _panelKiosk;
+        // Displays turning off can leave the Y70 alone without a promotion; on-top follows here, not only in the poll.
+        created.DisplayChanged = () =>
+        {
+            SyncKeepCursorOff();
+            if (PanelDisplay.Find() is { } m) created.SetTopmost(Y70Traits(_state, m).Topmost);
+        };
         if (_state?.PanelScreenOff == true) created.SetHostVisible(false);
         // Drop the reference on ANY teardown, including one the OS drives
         // directly (bypassing ClosePanelKiosk), so a dead kiosk never
@@ -296,7 +304,7 @@ internal static class Program
             if (ReferenceEquals(_panelKiosk, created)) _panelKiosk = null;
             SyncKeepCursorOff();
         };
-        Log.Info($"panel kiosk opened on monitor={target.Index} guard={reserve} seeThrough={seeThrough} compat={compat} topmost={topmost}");
+        Log.Info($"panel kiosk opened on monitor={target.Index} guard={reserve} seeThrough={seeThrough} compat={compat} topmost={topmost} primary={traits.IsPrimary}");
         SyncKeepCursorOff();
     }
 
@@ -305,7 +313,7 @@ internal static class Program
     private static void SyncKeepCursorOff()
     {
         var bounds = new List<Native.RECT>();
-        if (_state?.Y70KeepCursorOff == true && _panelKiosk is { } k && k.Hwnd != IntPtr.Zero)
+        if (_state?.Y70KeepCursorOff == true && _panelKiosk is { } k && k.Hwnd != IntPtr.Zero && !k.IsPrimary)
             bounds.Add(k.MonitorBounds);
         _monitorKiosks?.AddKeepOffBounds(bounds);
         TouchCursorGuard.KeepOffBounds = bounds.ToArray();
@@ -459,6 +467,7 @@ internal static class Program
                 // kiosk on an unplugged monitor closes (and a replugged
                 // assigned monitor respawns) without waiting for the poll.
                 Identify.OnDisplayChange();
+                _guardSweepPending = true;
                 _ = PollAsync();
                 _ = PostMonitorsAsync();
                 return IntPtr.Zero;
@@ -612,6 +621,10 @@ internal static class Program
         catch (Exception ex) { Log.Error($"post monitors: {ex.Message}"); }
     }
 
+    // Set by WM_DISPLAYCHANGE, consumed after the kiosks are reconciled. Sweeping
+    // from the message itself could use a guard's pre-change bounds.
+    private static bool _guardSweepPending;
+
     private static void Apply(OverlayState state)
     {
         _state = state;
@@ -619,6 +632,11 @@ internal static class Program
         catch (Exception ex) { Log.Error($"panel kiosk reconcile: {ex.Message}"); }
         try { _monitorKiosks?.Reconcile(state.Assignments, _pairedToken); }
         catch (Exception ex) { Log.Error($"monitor-kiosk reconcile: {ex.Message}"); }
+        if (_guardSweepPending)
+        {
+            _guardSweepPending = false;
+            PanelMonitorGuard.OnDisplaysReconciled();
+        }
         SyncKeepCursorOff();
         try { Identify.Apply(state.Identify); }
         catch (Exception ex) { Log.Error($"identify: {ex.Message}"); }
@@ -644,7 +662,8 @@ internal static class Program
             return;
         }
         kiosk.SetMonitorGuard(state.ReserveMonitor);
-        kiosk.SetTopmost(state.PanelAlwaysOnTop);
+        var target = PanelDisplay.Find();
+        kiosk.SetTopmost(target is null ? state.PanelAlwaysOnTop : Y70Traits(state, target).Topmost);
         kiosk.ReassertTaskbar();
         kiosk.SetHostVisible(!state.PanelScreenOff);
         if (kiosk.HasConfirmedContent && !kiosk.Failed) _kioskUnconfirmedRecreates = 0;
@@ -659,12 +678,17 @@ internal static class Program
         }
         else
         {
-            var target = PanelDisplay.Find();
             var b = kiosk.MonitorBounds;
             if (target is not null
                 && !(target.Bounds.Left == b.Left && target.Bounds.Top == b.Top
                      && target.Bounds.Right == b.Right && target.Bounds.Bottom == b.Bottom))
                 reason = $"monitor bounds changed -> {target.Bounds.Width}x{target.Bounds.Height}";
+            // The primary display wires differently (no guards, work-area fit), so either direction is a recreate.
+            else if (target is not null && kiosk.IsPrimary != Y70Traits(state, target).IsPrimary)
+                reason = $"primary changed -> {target.Primary}";
+            else if (target is not null && !SameRect(kiosk.PlacedBounds, kiosk.TargetRect(target)))
+                kiosk.Refit(target);
+            if (reason is null && target is not null) kiosk.SyncDisplayId(target);
         }
         if (reason is null) return;
         Log.Info($"panel kiosk {reason}; recreating");
@@ -683,4 +707,10 @@ internal static class Program
             TouchCursorGuard.Release();
         }
     }
+
+    private static KioskTraits Y70Traits(OverlayState? state, MonitorInfo target)
+        => KioskPolicy.ResolveY70(state, target.Primary, Monitors.Enumerate().Count <= 1);
+
+    private static bool SameRect(Native.RECT a, Native.RECT b)
+        => a.Left == b.Left && a.Top == b.Top && a.Right == b.Right && a.Bottom == b.Bottom;
 }

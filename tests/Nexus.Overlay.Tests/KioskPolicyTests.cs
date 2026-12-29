@@ -153,4 +153,58 @@ public class KioskPolicyTests
         => Assert.Equal(
             "{\"type\":\"nexus.panel.origin\",\"originX\":0,\"originY\":26.67,\"fullW\":1706.67,\"fullH\":960}",
             KioskBounds.OriginMessageJson(new KioskBounds.Box(0, 40, 2560, 1440), Mon, 144));
+
+    [Fact]
+    public void Y70OnSecondaryKeepsItsGlobalSettings()
+    {
+        var state = new OverlayState { ReserveMonitor = true, Y70KeepCursorOff = true, PanelAlwaysOnTop = true, Y70Backdrop = "desktop" };
+        var t = KioskPolicy.ResolveY70(state, monitorIsPrimary: false, onlyDisplay: false);
+        Assert.False(t.IsPrimary);
+        Assert.True(t.Reserve);
+        Assert.True(t.KeepCursorOff);
+        Assert.True(t.SeeThrough);
+        Assert.True(t.Topmost);
+        Assert.False(t.ClickThrough);
+    }
+
+    [Fact]
+    public void Y70AsTheOnlyOrPrimaryDisplayDropsEveryGuard()
+    {
+        var state = new OverlayState { ReserveMonitor = true, Y70KeepCursorOff = true };
+        var t = KioskPolicy.ResolveY70(state, monitorIsPrimary: true, onlyDisplay: false);
+        Assert.True(t.IsPrimary);
+        Assert.False(t.Reserve);
+        Assert.False(t.KeepCursorOff);
+        Assert.False(t.AllowTaskbarGuard);
+    }
+
+    [Fact]
+    public void Y70BeforeTheFirstStateUsesServiceDefaults()
+    {
+        var secondary = KioskPolicy.ResolveY70(null, monitorIsPrimary: false, onlyDisplay: false);
+        Assert.True(secondary.Reserve);
+        Assert.False(secondary.KeepCursorOff);
+        Assert.True(secondary.Topmost);
+        Assert.False(KioskPolicy.ResolveY70(null, monitorIsPrimary: true, onlyDisplay: false).Reserve);
+    }
+
+    [Fact]
+    public void Y70PrimaryWithAnotherMonitorKeepsTheOnTopSetting()
+    {
+        Assert.True(KioskPolicy.ResolveY70(new OverlayState { PanelAlwaysOnTop = true }, monitorIsPrimary: true, onlyDisplay: false).Topmost);
+        Assert.False(KioskPolicy.ResolveY70(new OverlayState { PanelAlwaysOnTop = false }, monitorIsPrimary: true, onlyDisplay: false).Topmost);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Y70AsTheOnlyDisplayIsNeverOnTopAndDropsEveryGuard(bool monitorIsPrimary)
+    {
+        var state = new OverlayState { PanelAlwaysOnTop = true, ReserveMonitor = true, Y70KeepCursorOff = true };
+        var t = KioskPolicy.ResolveY70(state, monitorIsPrimary, onlyDisplay: true);
+        Assert.False(t.Topmost);
+        Assert.True(t.IsPrimary);
+        Assert.False(t.Reserve);
+        Assert.False(t.KeepCursorOff);
+    }
 }

@@ -39,7 +39,8 @@ internal static class UserDataPaths
                 NexusRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)), leaf);
             var legacy = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Nexus", leaf);
-            try { ProfileMigration.Run(legacy, dir, state, Log.Info, ProfileMigration.CanDecryptCryptKey); }
+            Func<string, LegacyAccess>? restore = OperatingSystem.IsWindows() ? LegacyProfileAccess.Restore : null;
+            try { ProfileMigration.Run(legacy, dir, state, Log.Info, ProfileMigration.CanDecryptCryptKey, restore); }
             catch (Exception ex) { Log.Warn($"profile migration failed: {ex.Message}"); }
             Resolved[leaf] = dir;
             return dir;
@@ -90,11 +91,16 @@ internal static class ProfileMigration
     /// state is lost if the browser created that item before a retry. The
     /// marker is written only when every item was copied or skipped, so any
     /// failure retries on the next launch. Best effort: false on failure.
+    /// <paramref name="restore"/> makes an item under the locked legacy folder
+    /// readable first; an item it refuses is skipped for good.
     /// </summary>
     internal static bool Run(string legacyDir, string newDir, StateItem[] state, Action<string>? log = null,
-        Func<string, bool>? keyOk = null)
+        Func<string, bool>? keyOk = null, Func<string, LegacyAccess>? restore = null)
     {
-        if (File.Exists(Path.Combine(newDir, MarkerName)) || !Directory.Exists(legacyDir)) return false;
+        if (File.Exists(Path.Combine(newDir, MarkerName))) return false;
+        // A locked legacy folder reads as missing, so an item found below also counts.
+        var found = Directory.Exists(legacyDir);
+        if (!found && restore is null) return false;
         var ok = true;
         var copied = new System.Collections.Generic.HashSet<string>();
         foreach (var item in state)
@@ -103,8 +109,29 @@ internal static class ProfileMigration
             var dst = Path.Combine(newDir, item.Rel);
             var temp = dst + ".migrating";
             try { DeleteIfPresent(temp); } catch { }
-            if (!(Directory.Exists(src) || File.Exists(src)) || Directory.Exists(dst) || File.Exists(dst)) continue;
+            if (Directory.Exists(dst) || File.Exists(dst)) continue;
             if (item.After is not null && !copied.Contains(item.After)) continue;
+            if (restore is not null)
+            {
+                try
+                {
+                    var access = restore(src);
+                    if (access != LegacyAccess.Absent) found = true;
+                    if (access == LegacyAccess.Refused)
+                    {
+                        log?.Invoke($"profile migration of {item.Rel} skipped: not all of it belongs to this user");
+                        continue;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    found = true;
+                    ok = false;
+                    log?.Invoke($"profile migration of {item.Rel} failed: {ex.Message}");
+                    continue;
+                }
+            }
+            if (!(Directory.Exists(src) || File.Exists(src))) continue;
             if (item.RequiresDecryptableKey && keyOk is not null && !keyOk(src)) continue;
             try
             {
@@ -121,12 +148,12 @@ internal static class ProfileMigration
                 try { DeleteIfPresent(temp); } catch { }
             }
         }
-        if (!ok) return false;
+        if (!ok || !found) return false;
         try
         {
             Directory.CreateDirectory(newDir);
             File.WriteAllText(Path.Combine(newDir, MarkerName), "");
-            log?.Invoke("migrated profile state to the per-user folder");
+            if (copied.Count > 0) log?.Invoke("migrated profile state to the per-user folder");
             return true;
         }
         catch (Exception ex)
@@ -213,6 +240,9 @@ internal static class ProfileMigration
         else if (File.Exists(path)) File.Delete(path);
     }
 
+    /// <summary>The leveldb LOCK is recreated by the browser; copying a held one fails.</summary>
+    internal static bool IsLockFile(string name) => string.Equals(name, "LOCK", StringComparison.OrdinalIgnoreCase);
+
     private static void Copy(string src, string dst)
     {
         if (File.Exists(src)) { CopyFile(src, dst); return; }
@@ -232,8 +262,7 @@ internal static class ProfileMigration
         Directory.CreateDirectory(dst);
         foreach (var file in Directory.EnumerateFiles(src))
         {
-            // The leveldb LOCK is recreated by the browser; copying a held one fails.
-            if (string.Equals(Path.GetFileName(file), "LOCK", StringComparison.OrdinalIgnoreCase)) continue;
+            if (IsLockFile(Path.GetFileName(file))) continue;
             CopyFile(file, Path.Combine(dst, Path.GetFileName(file)));
         }
         foreach (var sub in Directory.EnumerateDirectories(src))

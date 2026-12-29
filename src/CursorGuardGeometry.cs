@@ -9,6 +9,9 @@ internal static class CursorGuardGeometry
     /// <summary>Signature Windows puts in the extra info of mouse input promoted from touch or pen.</summary>
     public static bool IsTouchOrPen(nuint extraInfo) => (extraInfo & 0xFFFFFF00u) == 0xFF515700u;
 
+    /// <summary>The touch half of <see cref="IsTouchOrPen"/>: bit 7 is set for touch and clear for pen.</summary>
+    public static bool IsTouch(nuint extraInfo) => (extraInfo & 0xFFFFFF80u) == 0xFF515780u;
+
     /// <summary>True when the cursor is on a kept-off panel, or on a kiosk the mouse did not move it onto.</summary>
     public static bool MustLeave(bool onKiosk, bool onKeepOff, bool mouseOnPanel) =>
         onKeepOff || (onKiosk && !mouseOnPanel);
