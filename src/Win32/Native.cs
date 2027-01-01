@@ -187,6 +187,7 @@ internal static unsafe class Native
     public const int SM_CXFRAME = 32;
     public const int SM_CYFRAME = 33;
     public const int SM_CXPADDEDBORDER = 92;
+    public const int SM_SHUTTINGDOWN = 0x2000;
 
     // DPI awareness contexts (passed as IntPtr, negative magic constants).
     public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new(-4);

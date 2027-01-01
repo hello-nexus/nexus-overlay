@@ -74,6 +74,10 @@ internal static class WebView2Vtable
     public const int Wv2_add_ProcessFailed = 25;
     public const int Wv2_remove_ProcessFailed = 26;
     public const int ProcessFailedArgs_get_ProcessFailedKind = 3;
+    // ICoreWebView2ProcessFailedEventArgs2 (QI the args).
+    public const int ProcessFailedArgs2_get_Reason = 4;
+    public const int ProcessFailedArgs2_get_ExitCode = 5;
+    public const int ProcessFailedArgs2_get_ProcessDescription = 6;
     public const int Wv2_AddScriptToExecuteOnDocumentCreated = 27;
     public const int Wv2_RemoveScriptToExecuteOnDocumentCreated = 28;
     public const int Wv2_ExecuteScript = 29;

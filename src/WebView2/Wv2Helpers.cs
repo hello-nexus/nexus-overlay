@@ -317,6 +317,26 @@ internal static unsafe class Wv2
         return hr;
     }
 
+    /// <summary>Reason, exit code and process description of a failure for the log; empty when the runtime predates args2.</summary>
+    public static string ProcessFailedArgs_Describe(IntPtr args)
+    {
+        if (args == IntPtr.Zero) return "";
+        var args2 = QueryInterface(args, WebView2Native.IID_ICoreWebView2ProcessFailedEventArgs2);
+        if (args2 == IntPtr.Zero) return "";
+        try
+        {
+            int reason = -1, exitCode = 0;
+            IntPtr p = IntPtr.Zero;
+            ((delegate* unmanaged[Stdcall]<IntPtr, int*, int>)Slot(args2, WebView2Vtable.ProcessFailedArgs2_get_Reason))(args2, &reason);
+            ((delegate* unmanaged[Stdcall]<IntPtr, int*, int>)Slot(args2, WebView2Vtable.ProcessFailedArgs2_get_ExitCode))(args2, &exitCode);
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Slot(args2, WebView2Vtable.ProcessFailedArgs2_get_ProcessDescription))(args2, &p);
+            var process = p == IntPtr.Zero ? "" : Marshal.PtrToStringUni(p);
+            if (p != IntPtr.Zero) Marshal.FreeCoTaskMem(p);
+            return $" reason={reason} exit=0x{exitCode:X8} process='{process}'";
+        }
+        finally { Release(args2); }
+    }
+
     public static int Wv2_add_NavigationStarting(IntPtr wv2, IntPtr handler, out long token)
     {
         long t;

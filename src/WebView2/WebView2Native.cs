@@ -103,6 +103,9 @@ internal static unsafe class WebView2Native
     public static readonly Guid IID_ICoreWebView2ProcessFailedEventArgs =
         new("8155a9a4-1474-4a86-8cae-151b0fa6b8ca");
 
+    public static readonly Guid IID_ICoreWebView2ProcessFailedEventArgs2 =
+        new("4dab9422-46fa-4c3e-a5d2-41d2071d3680");
+
     public static readonly Guid IID_ICoreWebView2NavigationStartingEventHandler =
         new("9adbe429-f36d-432b-9ddc-f8881fbd76e3");
 

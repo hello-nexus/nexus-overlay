@@ -1124,7 +1124,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         {
             kind = read;
         }
-        Log.Warn($"panel-kiosk process failed kind={kind}");
+        Log.Warn($"panel-kiosk process failed kind={kind}{Wv2.ProcessFailedArgs_Describe(args)}");
         owner._widgets?.DestroyAll("kiosk process failed");
         var pageGone = PanelActivation.IsFatalProcessFailure(kind);
         owner.OnPageLost(pageAlive: !pageGone);

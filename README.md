@@ -44,6 +44,7 @@ When no surface needs to be visible (no panel assignments, dashboard hidden, pan
 src/
   Program.cs              # entry, singleton mutex, state reconcile, idle exit
   DashboardWindow.cs      # / dashboard window
+  DashboardRecovery.cs    # pure pacing and limit for rebuilding the dashboard page after its WebView2 process exits
   PanelKioskWindow.cs     # /panel/:deviceId fullscreen kiosk (Y70/Y80)
   WebViewWidgetHost.cs    # kiosk Web View widget: native WebView2 child views driven by the panel page's bridge
   WebViewWidgetPlan.cs    # pure bridge protocol, rect mapping and view registry for the Web View widget

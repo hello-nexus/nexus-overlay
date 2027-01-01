@@ -45,6 +45,8 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     // to grab. 12 matches Edge / Settings / Microsoft Store custom frames.
     private const int ResizeGrabLogical = 12;
     private const uint WM_INIT_CONTROLLER = Native.WM_USER + 2;
+    private static readonly UIntPtr TIMER_RECOVER = new(1);
+    private const uint ShutdownRecheckMs = 5_000;
     private const int PermissionStateAllow = 1;
     private const int PermissionStateDeny = 2;
     private const int PermissionKindMultipleAutomaticDownloads = 7;
@@ -73,6 +75,7 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     private IntPtr _ctrlCreatedHandler;
     private IntPtr _navStartingHandler;
     private IntPtr _navCompletedHandler;
+    private IntPtr _processFailedHandler;
     private IntPtr _newWindowHandler;
     private IntPtr _permissionHandler;
     private IntPtr _webMessageHandler;
@@ -89,11 +92,18 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     // Set while the shell's own failure document is up, so its load does not
     // read as another failed navigation.
     private bool _showingErrorPage;
+    private long _processFailedToken;
     private long _newWindowToken;
     private long _permissionToken;
     private long _webMessageToken;
     private bool _disposed;
     private bool _saveOnClose;
+    private readonly DashboardRecovery _recovery = new();
+    private bool _pageLost;
+    private bool _recoverPending;
+    private bool _shutdownLogged;
+    // A rebuild after the first show must not take the foreground or undo a maximize.
+    private bool _revealed;
     // Last WM_SIZE kind, for skipping the per-tick repeats during an
     // interactive resize (see WM_SIZE handler).
     private int _lastSizeKind = Native.SIZE_RESTORED;
@@ -334,6 +344,8 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     public void ShowAndFocus()
     {
         if (Hwnd == IntPtr.Zero) return;
+        // The user asked for the window, so a page the retries gave up on gets another try.
+        if (_pageLost && !_recoverPending) Recover(userInitiated: true);
         MoveOffPanelKiosk();
         // Re-apply the last app-resolved theme in case the page pushed a new
         // one while the window was hidden, which would otherwise paint stale
@@ -358,11 +370,8 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     // yet, redirect the pending init navigation instead.
     public void Navigate(string url)
     {
-        if (_coreWebView2 == IntPtr.Zero)
-        {
-            _navigationUrl = url;
-            return;
-        }
+        _navigationUrl = url;
+        if (_coreWebView2 == IntPtr.Zero || _pageLost) return;
         var hr = Wv2.Wv2_Navigate(_coreWebView2, url);
         Log.Info($"dashboard re-navigate hr=0x{hr:X8} url={LogRedact.Url(url)}");
     }
@@ -374,6 +383,14 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
             case WM_INIT_CONTROLLER:
                 InitController();
                 return IntPtr.Zero;
+
+            case Native.WM_TIMER:
+                if (wParam == (IntPtr)(long)TIMER_RECOVER.ToUInt64())
+                {
+                    Recover();
+                    return IntPtr.Zero;
+                }
+                return null;
 
             case Native.WM_ACTIVATE:
                 // DWM resets the extended frame margins on some activation
@@ -635,7 +652,7 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
 
     // ===================== WebView2 init flow =====================
 
-    private void StartWebView2Init()
+    private void StartWebView2Init(bool retryOnFailure = false)
     {
         // Same user-data-dir as the panel kiosks so Chromium reuses the existing
         // browser/GPU/utility processes instead of spawning a second tree.
@@ -651,6 +668,12 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
             if (WebView2Native.Failed(hr))
             {
                 Log.Error($"dashboard env init failed hr=0x{hr:X8}");
+                // An automatic rebuild keeps the window and retries; only an open the user asked for prompts and closes.
+                if (retryOnFailure)
+                {
+                    OnPageLost("env request failed");
+                    return;
+                }
                 WebView2RuntimeInstaller.OnEnvInitFailed("dashboard", hr, userInitiated: true);
                 // Tear the empty host down so the next open constructs (and asks) again.
                 Native.PostMessageW(Hwnd, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
@@ -669,7 +692,11 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
     private void OnEnvCreated(int errorCode, IntPtr env)
     {
         Log.Info($"dashboard env created err=0x{errorCode:X8} env=0x{env:X}");
-        if (WebView2Native.Failed(errorCode) || env == IntPtr.Zero) return;
+        if (WebView2Native.Failed(errorCode) || env == IntPtr.Zero)
+        {
+            OnPageLost("env creation failed");
+            return;
+        }
         Wv2.AddRef(env);
         _env = env;
         Native.PostMessageW(Hwnd, WM_INIT_CONTROLLER, IntPtr.Zero, IntPtr.Zero);
@@ -681,6 +708,42 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         _ctrlCreatedHandler = WebView2Callbacks.CreateControllerCreatedHandler(&OnControllerCreatedStatic);
         var hr = Wv2.Env_CreateCoreWebView2Controller(_env, Hwnd, _ctrlCreatedHandler);
         Log.Info($"dashboard CreateCoreWebView2Controller hr=0x{hr:X8}");
+        if (WebView2Native.Failed(hr)) OnPageLost("controller request failed");
+    }
+
+    // Without a rebuild the window stays up with only its backdrop.
+    private void OnPageLost(string why)
+    {
+        _pageLost = true;
+        if (_disposed || _recoverPending) return;
+        if (_recovery.NextDelayMs(Environment.TickCount64) is not { } delayMs)
+        {
+            Log.Error($"dashboard page lost ({why}); not rebuilding again until the window is reopened");
+            return;
+        }
+        Log.Warn($"dashboard page lost ({why}); rebuilding in {delayMs} ms");
+        _recoverPending = true;
+        Native.SetTimer(Hwnd, TIMER_RECOVER, (uint)delayMs, IntPtr.Zero);
+    }
+
+    private void Recover(bool userInitiated = false)
+    {
+        if (Native.GetSystemMetrics(Native.SM_SHUTTINGDOWN) != 0)
+        {
+            // No new browser during a sign-out, but it can still be cancelled.
+            if (!_shutdownLogged) Log.Info("dashboard rebuild waits: Windows is signing out or shutting down");
+            _shutdownLogged = true;
+            _recoverPending = true;
+            Native.SetTimer(Hwnd, TIMER_RECOVER, ShutdownRecheckMs, IntPtr.Zero);
+            return;
+        }
+        Native.KillTimer(Hwnd, TIMER_RECOVER);
+        _recoverPending = false;
+        if (_disposed || !_pageLost) return;
+        _pageLost = false;
+        _showingErrorPage = false;
+        ReleaseWebView();
+        StartWebView2Init(retryOnFailure: !userInitiated);
     }
 
     // WebView2 can't see a host minimize; hidden, the page stops rendering and
@@ -713,6 +776,7 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         if (WebView2Native.Failed(errorCode) || controller == IntPtr.Zero)
         {
             Log.Error($"dashboard controller creation failed hr=0x{errorCode:X8}");
+            OnPageLost("controller creation failed");
             return;
         }
         Wv2.AddRef(controller);
@@ -733,6 +797,7 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         if (WebView2Native.Failed(Wv2.Ctrl_get_CoreWebView2(_controller, out _coreWebView2)) || _coreWebView2 == IntPtr.Zero)
         {
             Log.Error("dashboard get_CoreWebView2 failed");
+            OnPageLost("no CoreWebView2");
             return;
         }
         _coreWebView2_19 = Wv2.QueryInterface(_coreWebView2, Wv2.IID_ICoreWebView2_19);
@@ -794,6 +859,14 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         var navcHr = Wv2.Wv2_add_NavigationCompleted(_coreWebView2, _navCompletedHandler, out _navCompletedToken);
         if (WebView2Native.Failed(navcHr)) Log.Error($"dashboard add_NavigationCompleted failed hr=0x{navcHr:X8}");
 
+        _processFailedHandler = WebView2Callbacks.CreateProcessFailedHandler(&OnProcessFailedStatic);
+        var pfHr = Wv2.Wv2_add_ProcessFailed(_coreWebView2, _processFailedHandler, out _processFailedToken);
+        if (WebView2Native.Failed(pfHr))
+        {
+            Log.Error($"dashboard add_ProcessFailed failed hr=0x{pfHr:X8}");
+            OnPageLost("no process watch");
+        }
+
         _newWindowHandler = WebView2Callbacks.CreateNewWindowRequestedHandler(&OnNewWindowRequestedStatic);
         var nwHr = Wv2.Wv2_add_NewWindowRequested(_coreWebView2, _newWindowHandler, out _newWindowToken);
         if (WebView2Native.Failed(nwHr)) Log.Error($"dashboard add_NewWindowRequested failed hr=0x{nwHr:X8}");
@@ -835,7 +908,10 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
 
         var hr = Wv2.Wv2_Navigate(_coreWebView2, _navigationUrl);
         Log.Info($"dashboard Navigate hr=0x{hr:X8} url={LogRedact.Url(_navigationUrl)}");
+        if (WebView2Native.Failed(hr)) OnPageLost("navigate failed");
 
+        if (_revealed) return;
+        _revealed = true;
         // Reveal the window only after the controller is attached so
         // there's no flash of pre-WebView2 caption-bar-only frame. The panel
         // kiosk can appear after the window was created, so check again.
@@ -880,6 +956,8 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         }
         if (ok)
         {
+            // A reload by the user brings back a page whose renderer exited.
+            if (!owner._showingErrorPage && !owner._recoverPending) owner._pageLost = false;
             owner._showingErrorPage = false;
             return WebView2Native.S_OK;
         }
@@ -889,6 +967,21 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         var html = WebViewErrorPage.Html(owner._navigationUrl, status, owner._homeUrl);
         var hr = Wv2.Wv2_NavigateToString(owner._coreWebView2, html);
         if (WebView2Native.Failed(hr)) Log.Error($"dashboard NavigateToString hr=0x{hr:X8}");
+        return WebView2Native.S_OK;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+    private static int OnProcessFailedStatic(IntPtr self, IntPtr sender, IntPtr args)
+    {
+        var owner = FindByProcessFailedHandler(self);
+        if (owner is null) return WebView2Native.S_OK;
+        var kind = -1;
+        if (args != IntPtr.Zero && WebView2Native.Succeeded(Wv2.ProcessFailedArgs_get_Kind(args, out var read)))
+        {
+            kind = read;
+        }
+        Log.Warn($"dashboard process failed kind={kind}{Wv2.ProcessFailedArgs_Describe(args)}");
+        if (PanelActivation.IsFatalProcessFailure(kind)) owner.OnPageLost($"process failed kind={kind}");
         return WebView2Native.S_OK;
     }
 
@@ -1408,6 +1501,13 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         return null;
     }
 
+    private static DashboardWindow? FindByProcessFailedHandler(IntPtr handler)
+    {
+        foreach (var kv in _instances)
+            if (kv.Value._processFailedHandler == handler) return kv.Value;
+        return null;
+    }
+
     private static DashboardWindow? FindByNewWindowHandler(IntPtr handler)
     {
         foreach (var kv in _instances)
@@ -1436,11 +1536,8 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
         return null;
     }
 
-    public void Dispose()
+    private void ReleaseWebView()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _instances.TryRemove(_instanceId, out _);
         try
         {
             // Revoke event subscriptions on the inner ICoreWebView2 before
@@ -1453,6 +1550,7 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
                 if (_navCompletedToken != 0) { Wv2.Wv2_remove_NavigationCompleted(_coreWebView2, _navCompletedToken); _navCompletedToken = 0; }
                 if (_newWindowToken != 0) { Wv2.Wv2_remove_NewWindowRequested(_coreWebView2, _newWindowToken); _newWindowToken = 0; }
                 if (_permissionToken != 0) { Wv2.Wv2_remove_PermissionRequested(_coreWebView2, _permissionToken); _permissionToken = 0; }
+                if (_processFailedToken != 0) { Wv2.Wv2_remove_ProcessFailed(_coreWebView2, _processFailedToken); _processFailedToken = 0; }
                 if (_webMessageToken != 0) { Wv2.Wv2_remove_WebMessageReceived(_coreWebView2, _webMessageToken); _webMessageToken = 0; }
             }
             if (_coreWebView2_4 != IntPtr.Zero && _downloadToken != 0) { Wv2.Wv2_4_remove_DownloadStarting(_coreWebView2_4, _downloadToken); _downloadToken = 0; }
@@ -1476,12 +1574,22 @@ internal sealed unsafe class DashboardWindow : IWin32WindowOwner, IDisposable
             if (_envCreatedHandler != IntPtr.Zero) { Wv2.Release(_envCreatedHandler); _envCreatedHandler = IntPtr.Zero; }
             if (_ctrlCreatedHandler != IntPtr.Zero) { Wv2.Release(_ctrlCreatedHandler); _ctrlCreatedHandler = IntPtr.Zero; }
             if (_navStartingHandler != IntPtr.Zero) { Wv2.Release(_navStartingHandler); _navStartingHandler = IntPtr.Zero; }
+            if (_navCompletedHandler != IntPtr.Zero) { Wv2.Release(_navCompletedHandler); _navCompletedHandler = IntPtr.Zero; }
+            if (_processFailedHandler != IntPtr.Zero) { Wv2.Release(_processFailedHandler); _processFailedHandler = IntPtr.Zero; }
             if (_newWindowHandler != IntPtr.Zero) { Wv2.Release(_newWindowHandler); _newWindowHandler = IntPtr.Zero; }
             if (_permissionHandler != IntPtr.Zero) { Wv2.Release(_permissionHandler); _permissionHandler = IntPtr.Zero; }
             if (_webMessageHandler != IntPtr.Zero) { Wv2.Release(_webMessageHandler); _webMessageHandler = IntPtr.Zero; }
             if (_downloadHandler != IntPtr.Zero) { Wv2.Release(_downloadHandler); _downloadHandler = IntPtr.Zero; }
         }
-        catch (Exception ex) { Log.Error($"dashboard dispose: {ex.Message}"); }
+        catch (Exception ex) { Log.Error($"dashboard release webview: {ex.Message}"); }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _instances.TryRemove(_instanceId, out _);
+        ReleaseWebView();
         if (Hwnd != IntPtr.Zero)
         {
             Win32Window.Unregister(Hwnd);
